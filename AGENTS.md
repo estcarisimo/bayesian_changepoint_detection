@@ -13,6 +13,12 @@ A PyTorch implementation of two Bayesian changepoint detection algorithms:
   (default `-inf`) only exists to reproduce the truncated results of
   versions up to 1.1.0; that rule could discard the dominant term (see
   the docstring) and saved no work once the recursion was vectorized.
+  `offline_changepoint_marginals` returns only the marginal probability of
+  a changepoint at each index (`exp(Pcp).sum(0)`) from a backward and a
+  forward pass, without the `P` and `Pcp` tables; it must stay equal to the
+  table's column sums and to the enumeration of all segmentations
+  (`tests/test_offline_marginals.py`,
+  `tests/test_offline_zero_evidence.py`).
 - **Online** (`online_changepoint_detection`): Adams & MacKay (2007), a
   recursively updated posterior over *run length* (time since the last
   changepoint).
@@ -80,7 +86,7 @@ Two things that surprise people:
 | `tests/` | Test suite |
 | `benchmarks/` | Timings across released versions (`performance.py`) and detection quality on TCPD (`tcpd.py`); protocols in its README, results in `benchmarks/results/` |
 | `examples/` | Runnable scripts and notebooks |
-| `docs/`, `mkdocs.yml` | Documentation site; most pages include `README.md` sections through `<!-- --8<-- [start:name] -->` markers, so keep those markers intact |
+| `docs/`, `mkdocs.yml` | Documentation site. Each topic lives on one page here, and `README.md` stays a short front page that links to it. `docs/index.md` and `docs/citing.md` include the README's `intro`, `features`, `quickstart` and `citation` sections through `<!-- --8<-- [start:name] -->` markers, so keep those markers intact |
 
 ## Things that are easy to get wrong
 
@@ -107,7 +113,7 @@ hazard and cannot detect anything; a change at `t` appears as mass at run
 length `k` in column `t + k`. Use `get_map_changepoints(R)` or
 `changepoint_probabilities(R, lag)`; never threshold `R[0, :]`. Versions
 1.0.x returned un-normalized `R[0, t]` as `changepoint_probs`; that output
-is removed in the next release (see the Unreleased section of `CHANGELOG.md`).
+was removed in 1.1.0 (see `CHANGELOG.md`).
 
 **Online likelihood objects are stateful and single-use.** `update_theta`
 grows the parameter vectors by one entry per timestep and `pdf` increments an
@@ -120,8 +126,14 @@ a new online likelihood should declare it.
 **Log space vs. probability space differs by algorithm.** Priors return log
 probabilities and both likelihood families return log densities. The
 *offline* recursion stays in log space throughout (`logaddexp` /
-`logsumexp`). `online_changepoint_detection` does not: it exponentiates
-the predictive densities and updates `R` as ordinary probabilities with
+`logsumexp`), with one exception: from 400 observations the rows of `Pcp`
+are products with the transition matrix in probability space
+(`_TransitionRows`), block-scaled, and any column the product cannot
+settle to rounding goes back to the log-space sum. The table must keep
+every entry finite that the log-space sum gives, below `exp(-745)`
+included (`tests/test_offline_transition_rows.py`).
+`online_changepoint_detection` does not: it exponentiates the predictive
+densities and updates `R` as ordinary probabilities with
 multiplication and sums, renormalizing each column. (`viterbi_changepoints`, by
 contrast, keeps its score table `V` in log space and takes a max where the
 forward pass sums.) Check which

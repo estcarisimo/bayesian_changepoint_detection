@@ -19,6 +19,30 @@ from .online_likelihoods import BaseLikelihood as OnlineLikelihood
 # the offline changepoint table stops at the first row whose mass is lower.
 _NEGLIGIBLE_LOG_MASS = -1000.0
 
+# Rows of the offline changepoint table in probability space
+# (_TransitionRows). A row of Pcp is split into blocks of _ROW_BLOCK entries,
+# each scaled by its largest; entries more than exp(_BLOCK_LOG_RANGE) below
+# that, and transition probabilities below exp(_TRANSITION_LOG_FLOOR), are
+# left out of the product. _BLOCK_LOG_RANGE - _TRANSITION_LOG_FLOOR must stay
+# below 708 (tests/test_offline_transition_rows.py checks it): every product
+# that is kept is then at least exp(-700), a normal float64 (the smallest is
+# exp(-708.4)), so none underflows outside the bound on what was left out.
+# A result is kept only if it exceeds that bound by exp(_LEFT_OUT_MARGIN),
+# about 1 / eps.
+# Below _TRANSITION_ROWS_MIN_SIZE observations the per-row overhead outweighs
+# the gain and the table is filled in log space as before.
+_TRANSITION_ROWS_MIN_SIZE = 400
+_ROW_BLOCK = 32
+_BLOCK_LOG_RANGE = 100.0
+_TRANSITION_LOG_FLOOR = -600.0
+_LEFT_OUT_MARGIN = 37.0
+
+# offline_changepoint_marginals keeps the segment likelihoods between its two
+# passes while they fit in this many bytes (4 T^2: up to T = 8192, where the
+# measured peak, temporaries included, is about 310 MB), and
+# evaluates them twice beyond.
+_MARGINALS_CACHE_BYTES = 2**28
+
 
 def _nan_to_neg_inf(x: torch.Tensor) -> torch.Tensor:
     """Map NaN to -inf while leaving +/-inf untouched.
@@ -28,6 +52,116 @@ def _nan_to_neg_inf(x: torch.Tensor) -> torch.Tensor:
     entries into finite values that then take part in later recursions.
     """
     return torch.where(torch.isnan(x), torch.full_like(x, float("-inf")), x)
+
+
+class _TransitionRows:
+    """Rows of the offline changepoint table by transition-matrix products.
+
+    With ``W[a, t] = P[a, t] g(t - a + 1) Q[t + 1] / Q[a]``, the probability
+    that the segment starting at ``a`` ends at ``t`` (Fearnhead 2006,
+    section 2.1: the distribution of a changepoint given the previous one),
+    row ``j`` of the table is row ``j - 1`` times ``W``:
+
+        exp(Pcp[j, t]) = sum_a exp(Pcp[j - 1, a - 1]) W[a, t]
+
+    ``W`` does not depend on ``j``, so it is exponentiated once and each row
+    costs one product instead of one ``logsumexp`` over a ``[T, T]`` block.
+
+    A table row spans far more than the range of float64 (entries of
+    ``exp(-2000)`` next to entries near 1), and all of it is returned in log
+    space, so the product is not taken at one scale. The previous row is cut
+    into blocks of ``_ROW_BLOCK`` consecutive entries, each block is divided
+    by its largest entry, multiplied by its rows of ``W``, and the partial
+    sums are added in log space. Two kinds of terms are left out: entries
+    more than ``exp(_BLOCK_LOG_RANGE)`` below the largest of their block, and
+    entries of ``W`` below ``exp(_TRANSITION_LOG_FLOOR)``. For every column
+    the mass left out is bounded from above,
+
+        left out(t) <= sum of the row entries left out                (W <= 1)
+                     + exp(_TRANSITION_LOG_FLOOR) sum_{a <= reach(t)} exp(Pcp[j-1, a-1])
+
+    where ``reach(t)`` is the last ``a`` whose ``W[a, t]`` is below the
+    floor. A column whose product exceeds the bound by
+    ``exp(_LEFT_OUT_MARGIN)`` is exact to rounding: what was left out is
+    below one unit in its last place. Every other column is evaluated with
+    the log-space sum over ``B`` that the table used up to 1.3.0, so no
+    entry is lost to underflow, however small.
+
+    ``W <= 1`` holds by construction when ``Q`` is the full sum of eq. 2
+    (every term of that sum is at most the sum); it does not hold under the
+    legacy ``truncate`` rule, which this class is not used for.
+    """
+
+    def __init__(self, B: torch.Tensor, Q: torch.Tensor):
+        # B[a - 1, t - 1] = log(P[a, t] g(t - a + 1) Q[t + 1]) for a, t in 1 .. n - 2.
+        size = B.shape[0]
+        block_count = -(-size // _ROW_BLOCK)
+        neg_inf = float("-inf")
+        suffix = Q[1 : size + 1].unsqueeze(1)
+        W = torch.full(
+            (block_count * _ROW_BLOCK, size), neg_inf, device=B.device, dtype=B.dtype
+        )
+        # A start with zero evidence (Q[a] = -inf) is never reached: its row
+        # of W is 0, where the subtraction would give NaN.
+        W[:size] = torch.where(torch.isneginf(suffix), suffix, B - suffix)
+        below = (W[:size] < _TRANSITION_LOG_FLOOR) & ~torch.isneginf(W[:size])
+        # reach[t]: how many leading rows can hold an entry of column t that
+        # is below the floor (0 if the column has none).
+        from_bottom = below.flip(0).to(torch.uint8).argmax(dim=0)
+        self.reach = torch.where(
+            below.any(dim=0), size - from_bottom, torch.zeros_like(from_bottom)
+        )
+        del below, from_bottom
+        # Zeroing what is below the floor keeps every kept product at least
+        # exp(-700); the bound on what was left out covers these entries
+        # either way.
+        W.masked_fill_(W < _TRANSITION_LOG_FLOOR, neg_inf).exp_()
+        self.W = W.view(block_count, _ROW_BLOCK, size)
+        self.B = B
+        self.size = size
+        self.padded = torch.full(
+            (block_count * _ROW_BLOCK,), neg_inf, device=B.device, dtype=B.dtype
+        )
+
+    def row(self, j: int, previous: torch.Tensor, head: torch.Tensor) -> torch.Tensor:
+        """``Pcp[j, j:]`` from ``previous = Pcp[j - 1, j - 1 : n - 2]``.
+
+        ``head`` is ``previous - Q[j : n - 1]``, the factor of the log-space
+        sum, used for the columns the product cannot settle.
+        """
+        neg_inf = float("-inf")
+        first = (j - 1) // _ROW_BLOCK
+        self.padded[: j - 1] = neg_inf
+        self.padded[j - 1 : self.size] = previous
+        blocks = self.padded.view(-1, _ROW_BLOCK)[first:]
+        top = blocks.max(dim=1, keepdim=True).values
+        top = torch.where(torch.isneginf(top), torch.zeros_like(top), top)
+        scaled = blocks - top
+        out_of_range = scaled < -_BLOCK_LOG_RANGE
+        weights = scaled.masked_fill(out_of_range, neg_inf).exp()
+        sums = torch.bmm(weights.unsqueeze(1), self.W[first:]).squeeze(1)
+        row = torch.logsumexp(sums.log() + top, dim=0)[j - 1 :]
+
+        # Upper bound on the mass left out of each column (log space).
+        running = torch.logcumsumexp(previous, dim=0)
+        running = torch.cat([running.new_full((1,), neg_inf), running])
+        reach = (self.reach[j - 1 :] - (j - 1)).clamp(min=0)
+        left_out = _TRANSITION_LOG_FLOOR + running[reach]
+        dropped = out_of_range & ~torch.isneginf(scaled)
+        if bool(dropped.any()):
+            left_out = torch.logaddexp(
+                left_out, torch.logsumexp(blocks[dropped], dim=0)
+            )
+        settled = (row >= left_out + _LEFT_OUT_MARGIN) | torch.isneginf(left_out)
+        redo = torch.nonzero(~settled).squeeze(1)
+        if redo.numel():
+            row[redo] = self._log_space(j, head, redo)
+        return row
+
+    def _log_space(self, j: int, head: torch.Tensor, columns: torch.Tensor):
+        """The given columns of row ``j`` by the log-space sum over ``B``."""
+        M = self.B[j - 1 :, j - 1 :][:, columns] + head.unsqueeze(1)
+        return torch.logsumexp(M, dim=0)
 
 
 def _validate_data(data: torch.Tensor, likelihood_model) -> torch.Tensor:
@@ -68,6 +202,57 @@ def _validate_data(data: torch.Tensor, likelihood_model) -> torch.Tensor:
         if data.dim() == 1:
             data = data.unsqueeze(1)
     return data
+
+
+def _offline_device(
+    device: Optional[Union[str, torch.device]], likelihood_model
+) -> torch.device:
+    """Device for an offline recursion: the likelihood's unless one is given.
+
+    The offline recursions need float64, which MPS does not support, so MPS
+    falls back to the CPU with a warning (attributed to the caller of the
+    public function).
+    """
+    # Follow the likelihood when no device is given, as the online detector
+    # does, so opting into an accelerator once (on the likelihood) is enough.
+    if device is None and hasattr(likelihood_model, "device"):
+        device = likelihood_model.device
+    device = get_device(device)
+    if device.type == "mps":
+        warnings.warn(
+            "MPS does not support float64; running offline changepoint "
+            "detection on CPU instead.",
+            stacklevel=3,
+        )
+        device = torch.device("cpu")
+    return device
+
+
+def _log_length_prior(
+    prior_function: Callable[[int], float], n: int, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Segment-length prior of the offline model, in log space.
+
+    Returns ``g`` and ``log_one_minus_G``, both of shape ``[n + 1]`` and
+    indexed by length: ``g[l] = log g(l)`` for ``l = 1 .. n`` (a segment of
+    length 0 is impossible, so ``g[0] = -inf``) and
+    ``log_one_minus_G[l] = log(1 - G(l))`` with ``G(l) = sum_{i <= l} g(i)``,
+    the prior probability that a segment is longer than ``l``.
+    """
+    g = torch.full((n + 1,), float("-inf"), device=device, dtype=torch.float64)
+    for length in range(1, n + 1):
+        g[length] = float(prior_function(length))
+    # G[l] = log sum_{i=1}^{l} g(i) comes straight out of the cumulative sum.
+    G = torch.logcumsumexp(g, dim=0)
+    if n > 1 and bool(G[n - 1] > 1e-12):
+        raise ValueError(
+            "prior_function puts total mass "
+            f"{torch.exp(G[n - 1]).item():.4g} > 1 on segment lengths "
+            f"1..{n - 1}; it must be a (sub-)probability mass function on "
+            "lengths. For const_prior use p < 1 / (T - 1), e.g. p = 1 / (T + 1)."
+        )
+    # log(1 - G(l)) for every l, stable all the way up to G = 1 (-> -inf).
+    return g, torch.log(-torch.expm1(torch.clamp(G, max=0.0)))
 
 
 def offline_changepoint_detection(
@@ -152,6 +337,16 @@ def offline_changepoint_detection(
     ``j``, and the rows after it drops below ``exp(-1000)`` are skipped. ``J``
     is about the largest plausible number of changepoints plus a margin (for
     three clear changes, about 190 rows whatever ``T``), and at most ``T - 1``.
+    From 400 observations a row is a product with the transition matrix of
+    the changepoints, taken in probability space wherever float64 can hold
+    it and in log space elsewhere. The table is the same to rounding, with
+    the same entries finite, including those below ``exp(-745)``. The
+    rounding difference grows with the size of the log likelihoods: a few
+    units in the last place of ``|Q[0]|`` (log values within 2e-11 on
+    standardized data with ``|Q|`` in the thousands). A row whose total is
+    within rounding of ``exp(-1000)``, where the table stops, could in
+    principle be kept by one loop and skipped by the other. Shorter series, a series that requires a gradient
+    and the legacy ``truncate`` rule keep one ``logsumexp`` per row.
 
     Model (Fearnhead 2006, section 2): segment lengths are i.i.d. with mass
     function ``g``, except the last segment, whose length is only known to be
@@ -165,7 +360,12 @@ def offline_changepoint_detection(
     and the changepoint posteriors are ``Pcp[0, t] = P[0, t] Q[t+1] g(t+1) / Q[0]``
     for the first changepoint (first segment ``data[0:t+1]`` has length
     ``t + 1``) and, for the ``j``-th, a sum over the previous changepoint ``s``
-    of ``Pcp[j-1, s] P[s+1, t] Q[t+1] g(t-s) / Q[s+1]``. Versions up to 1.0.x
+    of ``Pcp[j-1, s] P[s+1, t] Q[t+1] g(t-s) / Q[s+1]``. A term whose
+    ``Q[s+1]`` is 0 (a likelihood that gives every segmentation of
+    ``data[s+1:]`` probability 0) is absent from the sum: no segmentation
+    with positive probability has a changepoint at ``s``, so ``Pcp[j-1, s]``
+    is 0 as well. Versions up to 1.3.0 evaluated that term as ``0 / 0`` and
+    lost the rest of the table to it. Versions up to 1.0.x
     evaluated ``g`` at length minus one in the first row, paired ``g`` with
     the wrong segment length in the later rows, and included a "length 0"
     term in ``G``; none of that is visible with ``const_prior``, all of it is
@@ -176,19 +376,7 @@ def offline_changepoint_detection(
     Fearnhead, P. (2006). Exact and efficient Bayesian inference for multiple
     changepoint problems. Statistics and Computing, 16(2), 203-213.
     """
-    # Follow the likelihood when no device is given, as the online detector
-    # does, so opting into an accelerator once (on the likelihood) is enough.
-    if device is None and hasattr(likelihood_model, "device"):
-        device = likelihood_model.device
-    device = get_device(device)
-    if device.type == "mps":
-        # The offline recursion needs float64, which MPS does not support.
-        warnings.warn(
-            "MPS does not support float64; running offline changepoint "
-            "detection on CPU instead.",
-            stacklevel=2,
-        )
-        device = torch.device("cpu")
+    device = _offline_device(device, likelihood_model)
     data = ensure_tensor(data, device=device)
     dtype = torch.float64
 
@@ -223,22 +411,8 @@ def offline_changepoint_detection(
     Q = torch.zeros(n, device=device, dtype=dtype)
     P = torch.full((n, n), float("-inf"), device=device, dtype=dtype)
 
-    # Segment-length prior in log space, indexed by length: g[l] = log g(l)
-    # for l = 1 .. n; a segment of length 0 is impossible, so g[0] = -inf and
-    # G[l] = log sum_{i=1}^{l} g(i) comes straight out of the cumulative sum.
-    g = torch.full((n + 1,), float("-inf"), device=device, dtype=dtype)
-    for length in range(1, n + 1):
-        g[length] = float(prior_function(length))
-    G = torch.logcumsumexp(g, dim=0)
-    if n > 1 and bool(G[n - 1] > 1e-12):
-        raise ValueError(
-            "prior_function puts total mass "
-            f"{torch.exp(G[n - 1]).item():.4g} > 1 on segment lengths "
-            f"1..{n - 1}; it must be a (sub-)probability mass function on "
-            "lengths. For const_prior use p < 1 / (T - 1), e.g. p = 1 / (T + 1)."
-        )
-    # log(1 - G(l)) for every l, stable all the way up to G = 1 (-> -inf).
-    log_one_minus_G = torch.log(-torch.expm1(torch.clamp(G, max=0.0)))
+    # Segment-length prior in log space, indexed by length.
+    g, log_one_minus_G = _log_length_prior(prior_function, n, device)
 
     # Initialize the last time point
     P[n - 1, n - 1] = likelihood_model.pdf(data, n - 1, n)
@@ -281,25 +455,238 @@ def offline_changepoint_detection(
     #   Pcp[j, t] = logsumexp_s (Pcp[j-1, s] - Q[s+1]) + B[s+1, t],
     #   B[a, t] = P[a, t] + Q[t+1] + g(t - a + 1)  for a <= t, -inf otherwise,
     # where data[a:t+1] is the segment between the two changepoints. B does not
-    # depend on j, so it is built once; each row is then one broadcast add and
-    # one logsumexp over the relevant corner of B.
+    # depend on j, so it is built once. A row is then a product with the
+    # transition matrix exp(B[a, t] - Q[a]) wherever that is exact
+    # (_TransitionRows), and one broadcast add and one logsumexp over the
+    # relevant corner of B otherwise: for short series, under the legacy
+    # truncation, where the "transition matrix" is not bounded by 1, and
+    # under autograd, where the gradient is taken through the log-space sum
+    # as before.
+    transition_rows = None
     if n > 2:
         index = torch.arange(1, n - 1, device=device)
         length = (index.unsqueeze(0) - index.unsqueeze(1) + 1).clamp(min=0)
         B = P[1 : n - 1, 1 : n - 1] + Q[2:].unsqueeze(0) + g[length]
         del length
         B.masked_fill_(torch.ones_like(B, dtype=torch.bool).tril(-1), float("-inf"))
+        log_space_only = (
+            legacy_truncation or B.requires_grad or n < _TRANSITION_ROWS_MIN_SIZE
+        )
+        if not log_space_only:
+            transition_rows = _TransitionRows(B, Q)
     for j in range(1, n - 1):
         # Row j-1 holds P(more than j-1 changepoints); once that is below
         # exp(-1000) every later entry is too, and exp() of all of them is
         # exactly 0 in float64 (whose smallest positive value is exp(-745)).
         if bool(torch.logsumexp(Pcp[j - 1], dim=0) < _NEGLIGIBLE_LOG_MASS):
             break
-        head = Pcp[j - 1, j - 1 : n - 2] - Q[j : n - 1]  # indexed by a = s + 1
-        M = B[j - 1 :, j - 1 :] + head.unsqueeze(1)
-        Pcp[j, j:] = _nan_to_neg_inf(torch.logsumexp(M, dim=0))
+        # head is indexed by a = s + 1. Where the suffix data[a:] has zero
+        # evidence (Q[a] = -inf) no segmentation has a changepoint at s, so
+        # Pcp[j-1, s] is -inf too, and so is row a of B (its entries are
+        # terms of the sum that defines Q[a]): the term is absent from the
+        # sum. The subtraction alone would give -inf - (-inf) = NaN there.
+        previous = Pcp[j - 1, j - 1 : n - 2]
+        suffix = Q[j : n - 1]
+        head = torch.where(torch.isneginf(suffix), suffix, previous - suffix)
+        if transition_rows is None:
+            row = torch.logsumexp(B[j - 1 :, j - 1 :] + head.unsqueeze(1), dim=0)
+        else:
+            row = transition_rows.row(j, previous, head)
+        Pcp[j, j:] = _nan_to_neg_inf(row)
 
     return Q, P, Pcp
+
+
+def offline_changepoint_marginals(
+    data: torch.Tensor,
+    prior_function: Callable[[int], float],
+    likelihood_model: OfflineLikelihood,
+    device: Optional[Union[str, torch.device]] = None,
+) -> torch.Tensor:
+    """
+    Log posterior probability of a changepoint at each index (offline).
+
+    The same model and the same posterior as ``offline_changepoint_detection``
+    (Fearnhead 2006), for the case where only the marginal probability of a
+    changepoint at each index is wanted: element ``t`` is
+    ``log P(a segment ends at t | data)``, which is what
+    ``torch.exp(Pcp).sum(0)`` reads off the table ``Pcp`` of
+    ``offline_changepoint_detection``. It is computed by one backward and one
+    forward pass over the segments, in O(T^2) time, without the ``[T, T]``
+    tables ``P`` and ``Pcp``: the running time does not depend on how many
+    changepoints the data hold, and the memory is about ``5 T^2`` bytes up to
+    ``T = 8192`` (310 MB there) and O(T) beyond, against ``48 T^2`` for
+    ``offline_changepoint_detection``.
+
+    Parameters
+    ----------
+    data : torch.Tensor
+        Time series data of shape [T] or [T, D] where T is time and D is dimensions.
+    prior_function : callable
+        Log prior probability mass of a segment length, as for
+        ``offline_changepoint_detection``: ``prior_function(l)`` returns
+        ``log P(length = l)`` for ``l = 1 .. T``.
+    likelihood_model : OfflineLikelihood
+        Likelihood model for computing segment probabilities.
+    device : str, torch.device, or None, optional
+        Device to place tensors on; defaults to the likelihood's device
+        (the CPU unless the likelihood was built elsewhere).
+
+    Returns
+    -------
+    log_marginals : torch.Tensor
+        Shape ``[T - 1]``, float64. ``log_marginals[t]`` is the log posterior
+        probability that a changepoint falls between ``data[t]`` and
+        ``data[t + 1]``: ``data[t]`` is the last observation of a segment
+        and ``data[t + 1]`` the first of the next. This is the index
+        convention of the columns of ``Pcp``. Each probability is in
+        ``[0, 1]`` up to rounding (a log value can exceed 0 by about 1e-13
+        when the probability is 1); their sum is the posterior expected number of
+        changepoints.
+
+    Examples
+    --------
+    >>> import torch
+    >>> from functools import partial
+    >>> from bayesian_changepoint_detection import (
+    ...     offline_changepoint_marginals, const_prior, offline_likelihoods
+    ... )
+    >>>
+    >>> data = torch.randn(100)
+    >>> prior_func = partial(const_prior, p=1 / 101)
+    >>> log_marginals = offline_changepoint_marginals(
+    ...     data, prior_func, offline_likelihoods.StudentT()
+    ... )
+    >>> detected_changepoints = torch.where(log_marginals.exp() > 0.5)[0]
+
+    Notes
+    -----
+    Notation as in ``offline_changepoint_detection`` (0-indexed): ``g(l)`` is
+    the prior mass of a segment of length ``l``, ``G`` its cumulative sum,
+    ``P[a, t]`` the marginal likelihood of ``data[a:t+1]`` as one segment.
+
+    Backward pass. ``Q[t] = p(data[t:] | a segment starts at t)`` is the
+    recursion of Fearnhead (2006, eq. 2), the one
+    ``offline_changepoint_detection`` runs:
+
+        Q[t] = sum_{s=t}^{T-2} P[t, s] g(s+1-t) Q[s+1]  +  P[t, T-1] (1 - G(T-1-t))
+
+    Forward pass. Let ``F[t] = p(data[0:t+1], a segment ends at t)`` for
+    ``t = 0 .. T-2``. Either the segment that ends at ``t`` is the first one,
+    or it starts at ``s + 1`` where an earlier segment ended at ``s``:
+
+        F[t] = P[0, t] g(t+1)  +  sum_{s=0}^{t-1} F[s] P[s+1, t] g(t-s)
+
+    Segments are independent given the changepoints (the product partition
+    structure the paper's recursions rest on), so the data after a
+    changepoint at ``t`` contribute ``Q[t+1]`` whatever came before, and
+    ``Q[0]`` is the evidence of all the data:
+
+        P(a segment ends at t | data) = F[t] Q[t+1] / Q[0]
+
+    The paper states the backward recursion and, from it, the distribution of
+    the first changepoint, ``P[0, t] g(t+1) Q[t+1] / Q[0]``, and of each
+    changepoint given the previous one, ``P[s+1, t] g(t-s) Q[t+1] / Q[s+1]``
+    (the two formulas behind the rows of ``Pcp``). The forward recursion is
+    their sum over the changepoint's rank: with ``F_j[t]`` the part of
+    ``F[t]`` in which exactly ``j`` changepoints precede ``t``,
+    ``exp(Pcp[j, t]) = F_j[t] Q[t+1] / Q[0]`` by induction on ``j``, and
+    ``F = sum_j F_j``. Hence, exactly,
+
+        exp(log_marginals) == exp(Pcp).sum(0)
+
+    up to rounding (about ``1e-12`` in practice). (Up to 1.3.0 the table
+    lost its rows after the first when a likelihood gave some suffix
+    ``data[t:]`` zero evidence, and its column sums were too small there;
+    this function has no division by ``Q[t]`` and always matched the
+    enumeration of all segmentations.) ``Pcp`` has a row for every
+    possible rank (``T - 1`` of them) and leaves out only rows whose total
+    mass is below ``exp(-1000)``, so its column sum is not capped at a number
+    of changepoints: both are the full posterior marginal. In log space the
+    two can differ where the marginal itself is below about ``exp(-700)``,
+    since ``exp(Pcp)`` underflows to 0 there and this function does not.
+
+    Both passes stay in log space and in float64. Each takes the likelihood
+    of all segments with a given start in one ``pdf_rows`` call and consumes
+    it at once (the forward pass adds the contribution of start ``a`` to
+    every ``F[t]`` with ``t >= a``; ``F[a - 1]`` is complete by then), so no
+    ``[T, T]`` table is needed. Up to ``T = 8192`` the backward pass keeps
+    its rows for the forward pass; for a longer series the forward pass
+    evaluates the likelihood a second time instead, which gives the same
+    values, takes 1.4 to 1.7 times as long and needs O(T) memory.
+
+    ``offline_changepoint_detection`` remains the function to use for the
+    evidence ``Q``, the segment table ``P`` (``segment_statistics`` needs
+    it) or the distribution of the ``j``-th changepoint.
+
+    References
+    ----------
+    Fearnhead, P. (2006). Exact and efficient Bayesian inference for multiple
+    changepoint problems. Statistics and Computing, 16(2), 203-213.
+    """
+    device = _offline_device(device, likelihood_model)
+    data = ensure_tensor(data, device=device)
+    dtype = torch.float64
+
+    data = _validate_data(data, likelihood_model)
+    n = data.shape[0]  # First dimension is time
+    # As in offline_changepoint_detection: sufficient statistics once per
+    # dataset, on the device the recursion runs on.
+    if hasattr(likelihood_model, "device"):
+        likelihood_model.device = device
+    setup = getattr(likelihood_model, "setup", None)
+    if setup is not None:
+        setup(data)
+
+    g, log_one_minus_G = _log_length_prior(prior_function, n, device)
+    if n == 1:  # no position for a changepoint
+        return torch.empty(0, device=device, dtype=dtype)
+
+    def prior_times_likelihood(t: int) -> tuple[torch.Tensor, torch.Tensor]:
+        # row[j] = log p(data[t:t+1+j]) for j = 0 .. n-1-t. Returns
+        # terms[j] = P[t, t+j] + g(j+1) for j = 0 .. n-2-t (a new tensor: the
+        # row belongs to the likelihood) and P[t, n-1].
+        row = likelihood_model.pdf_rows(data, t).to(device=device, dtype=dtype)
+        return row[: n - 1 - t] + g[1 : n - t], row[n - 1 - t]
+
+    # Both passes need P[t, s] + g(s-t+1) for every t <= s < n-1: 4 T^2 bytes.
+    # Up to the budget the backward pass keeps them for the forward pass;
+    # beyond it the forward pass evaluates the likelihood again, which gives
+    # the same numbers in O(T) memory.
+    keep = 4 * n * (n - 1) <= _MARGINALS_CACHE_BYTES
+    kept: list = [None] * (n - 1)
+
+    # Backward pass: Q[t] = log p(data[t:] | a segment starts at t).
+    Q = torch.empty(n, device=device, dtype=dtype)
+    Q[n - 1] = likelihood_model.pdf(data, n - 1, n)
+    for t in reversed(range(n - 1)):
+        terms, whole = prior_times_likelihood(t)
+        if keep:
+            kept[t] = terms
+        # The last segment data[t:] has prior mass P(length >= n - t).
+        Q[t] = torch.logaddexp(
+            torch.logsumexp(terms + Q[t + 1 :], dim=0),
+            whole + log_one_minus_G[n - 1 - t],
+        )
+
+    # Forward pass: F[t] = log p(data[0:t+1], a segment ends at t). Start
+    # ``a`` adds F[a-1] + P[a, t] + g(t-a+1) to every t >= a (F[-1] = 0: a
+    # segment starts at 0 with probability 1); F[a-1] has by then received
+    # every start below a, so it is final.
+    F = torch.full((n - 1,), float("-inf"), device=device, dtype=dtype)
+    for a in range(n - 1):
+        terms = kept[a] if keep else prior_times_likelihood(a)[0]
+        kept[a] = None
+        if a > 0:
+            terms = terms + F[a - 1]
+        if terms.requires_grad:
+            # autograd: no in-place update of values the graph still needs
+            F = torch.cat([F[:a], torch.logaddexp(F[a:], terms)])
+        else:
+            tail = F[a:]
+            torch.logaddexp(tail, terms, out=tail)
+
+    return _nan_to_neg_inf(F + Q[1:] - Q[0])
 
 
 def online_changepoint_detection(
@@ -398,9 +785,10 @@ def online_changepoint_detection(
         likelihood_model.to(device)
     T = data.shape[0]  # First dimension is time
 
-    # Initialize run length probability matrix
-    R = torch.zeros(T + 1, T + 1, device=device, dtype=torch.float32)
-    R[0, 0] = 1.0  # Initially, run length is 0 with probability 1
+    # Rows, not columns: each posterior write is then contiguous.
+    R_by_time = torch.zeros(T + 1, T + 1, device=device, dtype=torch.float32)
+    R_by_time[0, 0] = 1.0  # Initially, run length is 0 with probability 1
+    posterior = R_by_time[0, :1]
 
     # Process each data point sequentially
     for t in range(T):
@@ -415,25 +803,39 @@ def online_changepoint_detection(
 
         # Evaluate hazard function for current run lengths
         run_lengths = torch.arange(t + 1, device=device, dtype=torch.float32)
-        H = hazard_function(run_lengths)
+        # A hazard built with its own `device=` may live elsewhere; follow R.
+        # as_tensor also accepts a Python float or a NumPy array (a no-op for
+        # a tensor already on `device` in float32).
+        H = torch.as_tensor(
+            hazard_function(run_lengths), dtype=torch.float32, device=device
+        )
 
-        # Growth probabilities: shift probabilities down and right,
-        # scaled by hazard function and predictive probabilities
-        # R[r+1, t+1] = R[r, t] * p(x_t | r) * (1 - H(r))
-        R[1 : t + 2, t + 1] = R[0 : t + 1, t] * pred_probs * (1 - H)
+        # Growth, for the returned matrix R (column t + 1 is this row):
+        # R[r + 1, t + 1] = R[r, t] * p(x_t | r) * (1 - H(r)).
+        # The code writes that into posterior[1:] of row t + 1.
+        weighted = posterior * pred_probs
+        posterior = R_by_time[t + 1, : t + 2]
+        posterior[1:] = weighted * (1 - H)
 
-        # Changepoint probability: mass accumulates at r = 0
-        # R[0, t+1] = sum_r R[r, t] * p(x_t | r) * H(r)
-        R[0, t + 1] = torch.sum(R[0 : t + 1, t] * pred_probs * H)
+        # Changepoint mass at run length 0 of the same returned column:
+        # R[0, t + 1] = sum_r R[r, t] * p(x_t | r) * H(r).
+        # The code writes that sum into posterior[0].
+        posterior[0] = torch.sum(weighted * H)
 
-        # Normalize run length probabilities for numerical stability
-        total_prob = torch.sum(R[:, t + 1])
+        # Normalize run length probabilities for numerical stability.
+        # Keep `total_prob` a tensor.
+        total_prob = torch.sum(posterior)
         if total_prob > 0:
-            R[:, t + 1] = R[:, t + 1] / total_prob
+            posterior[:] = posterior / total_prob
 
         # Update likelihood model parameters with new observation
         likelihood_model.update_theta(x, t=t)
 
+    # Transpose in place: only the lower triangle was written.
+    R = R_by_time
+    for i in range(T):
+        R[i, i + 1 :] = R[i + 1 :, i]
+        R[i + 1 :, i] = 0
     map_run_lengths = torch.argmax(R, dim=0)
     return R, map_run_lengths
 
@@ -671,7 +1073,9 @@ def viterbi_changepoints(
             device=device, dtype=torch.float32
         )  # [t+1]
         run_lengths = torch.arange(t + 1, device=device, dtype=torch.float32)
-        H = hazard_function(run_lengths).to(device=device, dtype=torch.float32)
+        H = torch.as_tensor(
+            hazard_function(run_lengths), dtype=torch.float32, device=device
+        )
         scores = V[: t + 1, t] + log_pred  # best path into each r, times x_t
 
         # Growth: r -> r + 1, no changepoint.

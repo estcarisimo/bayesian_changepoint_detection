@@ -1,49 +1,17 @@
-# Devices: CPU, CUDA and Apple MPS
+# Devices
 
-Every likelihood and both detectors take a `device` argument, so the library
-runs unchanged on the CPU, on a CUDA GPU or on Apple's MPS backend. This page
-says what that argument does, what has been measured, and how to measure on
-your own hardware. Every code block below is executed by the test suite
-(`tests/test_docs_code_blocks.py`), on the CPU.
+Everything runs on the CPU by default. Use a GPU only for long series, and time
+it first. On the hardware we measured:
 
-**Short version:** everything runs on the CPU unless you ask for an
-accelerator, and you should ask only after timing it. On an Apple M-series
-laptop the CPU beats MPS by 6–30x for the online detectors, and the offline
-detector runs on the CPU whenever MPS is selected (see
-[What has been measured](#what-has-been-measured)). CUDA has not been
-benchmarked ([issue #43](https://github.com/hildensia/bayesian_changepoint_detection/issues/43)).
+- **Apple MPS** was slower than the CPU in every online run. The offline detector
+  cannot use it and runs on the CPU instead.
+- **CUDA** speeds up the offline detector from about 1,000 points. It speeds up
+  the online detector from 2,000 to 5,000 points in five dimensions and from
+  about 10,000 in one. It never helps the streaming detector.
 
-## How a device is chosen
+## Choose a device
 
-`get_device(None)` returns the CPU, and every likelihood constructor calls
-it, so a likelihood built without `device` lives on the CPU.
-`get_device("auto")` picks the first available of CUDA, MPS, CPU. (Up to
-1.1.0 the automatic choice was the default, which put every computation on
-an accelerator that was usually slower.)
-
-```python
-from bayesian_changepoint_detection import get_device, get_device_info
-
-print(get_device_info())  # cuda_available, mps_available, devices, ...
-print(get_device())  # cpu: the default
-print(get_device("auto"))  # the best available device on this machine
-print(get_device("cpu"))  # an explicit choice is returned unchanged
-```
-
-Both detectors use the **likelihood's** device when their own `device`
-argument is omitted, so choosing a device once, on the likelihood, is enough:
-
-- `online_changepoint_detection(data, hazard, likelihood, device=None)`,
-  `viterbi_changepoints` and `OnlineChangepointDetector`: when `device` is
-  given, the likelihood's state, the data and the run-length matrix `R` are
-  all moved to it. Either way everything ends up on one device, so mixed
-  CPU/GPU inputs cannot collide mid-recursion.
-- `offline_changepoint_detection(data, prior, likelihood, device=None)`
-  moves the data to that device and points the likelihood at it. The
-  recursion runs in float64. **MPS has no float64**, so when MPS is
-  selected the offline detector warns and runs on the CPU.
-
-With the defaults, nothing leaves the CPU:
+Name the device on the likelihood. The detector follows it.
 
 ```python
 from functools import partial
@@ -51,129 +19,111 @@ from functools import partial
 import torch
 
 from bayesian_changepoint_detection import (
-    const_prior,
     constant_hazard,
     get_map_changepoints,
-    offline_changepoint_detection,
     online_changepoint_detection,
+    online_likelihoods,
 )
-from bayesian_changepoint_detection.offline_likelihoods import StudentT as OfflineStudentT
-from bayesian_changepoint_detection.online_likelihoods import StudentT
 
 torch.manual_seed(0)
 data = torch.cat([torch.randn(100), torch.randn(100) + 3])
+hazard = partial(constant_hazard, 100)
 
-R, map_run_lengths = online_changepoint_detection(
-    data, partial(constant_hazard, 100), StudentT()
-)
-print("online, segment starts:", get_map_changepoints(R))
-print("R lives on", R.device)
-
-Q, P, changepoint_log_probs = offline_changepoint_detection(
-    data, partial(const_prior, p=1 / 201), OfflineStudentT()
-)
-changepoint_probs = torch.exp(changepoint_log_probs).sum(0)
-print("offline, P(change) > 0.5 at:", torch.where(changepoint_probs > 0.5)[0] + 1)
-```
-
-To opt into an accelerator, name it on the likelihood (or pass `"auto"`).
-The code below stays correct on a machine without CUDA because it falls
-back to the CPU.
-
-```python
 device = "cuda" if torch.cuda.is_available() else "cpu"
+likelihood = online_likelihoods.StudentT(device=device)
+R, _ = online_changepoint_detection(data, hazard, likelihood)
 
-likelihood = StudentT(device=device)
-R, map_run_lengths = online_changepoint_detection(data, partial(constant_hazard, 100), likelihood)
-print("R lives on", R.device)  # same device as the likelihood
-
-# Results move back to the CPU like any tensor.
-starts = get_map_changepoints(R).cpu()
-print(starts)
+print(R.device)  # the same device as the likelihood
+print(get_map_changepoints(R).cpu())
 ```
 
-The MPS and CPU results are not bit-identical (both are float32, the
-reductions differ in order); on the 200-point series above `R` agrees to
-4e-6 and the segment starts are the same.
+- `device="auto"` picks the first available of CUDA, MPS, and the CPU.
+- A `device` argument on the detector overrides the likelihood's device. The
+  detector moves the data, the likelihood, and the output of the hazard there.
+- The offline detector needs float64, which MPS does not have. If you select
+  MPS, it warns and runs on the CPU.
+- If CUDA fails with "no kernel image is available", install
+  [the wheel for your card](installation.md#use-a-cuda-gpu).
 
-## What has been measured
+## What we measured
 
-The online recursion is a Python loop over the observations, and each step
-works on tensors with at most `t + 1` entries. On an accelerator every step
-pays a kernel-launch cost that dwarfs the arithmetic unless the per-step work
-is large (high dimension, long series). The numbers in the README FAQ
-(["Why is it slow on my laptop with a GPU?"](https://github.com/hildensia/bayesian_changepoint_detection/blob/master/README.md#why-is-it-slow-on-my-laptop-with-a-gpu))
-were taken on an Apple M-series laptop with PyTorch 2.14, CPU against MPS:
-the CPU is 16x faster on 1 000 univariate points, 6x on 5 000, and 30x on
-1 000 points in 10 dimensions. The offline detector never runs on MPS.
+### MPS
 
-Nobody has published CUDA timings for this code. The claims of large GPU
-speedups that earlier versions of this documentation made were never
-measured and have been removed. If you measure, please report the numbers
-on [issue #43](https://github.com/hildensia/bayesian_changepoint_detection/issues/43)
-with the hardware, PyTorch version, dtype, series length and dimension.
+Online detector, Apple M-series laptop, PyTorch 2.14:
 
-## Measuring on your own hardware
+| Workload | CPU | MPS |
+|---|---|---|
+| `StudentT`, 1,000 points | 0.16 s | 2.5 s |
+| `StudentT`, 5,000 points | 1.7 s | 11 s |
+| `MultivariateT`, 10 dimensions, 1,000 points | 0.56 s | 17 s |
 
-`examples/gpu_acceleration.py` times the online detector on the CPU and, when
-CUDA is available, on the GPU, and checks that the two agree.
-`examples/benchmark_offline.py` times the offline detector at several
-lengths. For a quick check of your own workload, time it like this. Three
-details matter: GPU work is asynchronous, so synchronize before reading the
-clock; the first run includes kernel compilation, so discard it; and an
-online likelihood object accumulates state as it runs, so build a fresh one
-for every run rather than reusing it.
+### CUDA
+
+NVIDIA TITAN Xp against a six-core Intel i7-8700, PyTorch 2.14:
+
+| Workload | CUDA is faster from | At the largest size measured |
+|---|---|---|
+| Offline, 1 dimension | 500 to 1,000 points | 10.8x faster at 10,000 |
+| Offline, 5 dimensions | about 1,000 points | 6.1x faster at 10,000 |
+| Online, 1 dimension | about 10,000 points | 1.7x faster at 20,000 |
+| Online, 5 dimensions | 2,000 to 5,000 points | 4.2x faster at 20,000 |
+| Streaming, `max_run_length=1000` | never | 2.6x slower at 50,000 |
+
+The GPU and the CPU both date from 2017. A newer GPU would probably win at shorter lengths,
+but we have not measured one. If you have timings from other hardware, open an
+issue with the GPU, the PyTorch version, the series length, and the dimension. The
+[full tables](https://github.com/hildensia/bayesian_changepoint_detection/blob/master/benchmarks/results/2026-11-05-titan-xp-cuda.md)
+have every size and the protocol.
+
+On that CPU, the online detector was faster with one thread than with twelve at
+nearly every size. Try `torch.set_num_threads(1)`.
+
+## Time your own workload
+
+Build a new likelihood for each run, discard the first run, and synchronize the
+GPU before you read the clock.
 
 ```python
 import time
 
 
 def time_online(data, device, repeats=3):
-    hazard = partial(constant_hazard, 250)
     times = []
     for _ in range(repeats + 1):
-        likelihood = StudentT(device=device)  # single-use: one per run
-        if torch.cuda.is_available():
+        likelihood = online_likelihoods.StudentT(device=device)
+        if device == "cuda":
             torch.cuda.synchronize()
         start = time.perf_counter()
-        online_changepoint_detection(data, hazard, likelihood, device=device)
-        if torch.cuda.is_available():
+        online_changepoint_detection(data, hazard, likelihood)
+        if device == "cuda":
             torch.cuda.synchronize()
         times.append(time.perf_counter() - start)
-    return min(times[1:])  # drop the warm-up run
+    return min(times[1:])
 
 
-torch.manual_seed(0)
-series = torch.cat([torch.randn(150), torch.randn(150) + 3])
-print(f"cpu: {time_online(series, 'cpu'):.3f} s")
+print(f"cpu: {time_online(data, 'cpu'):.3f} s")
 if torch.cuda.is_available():
-    print(f"cuda: {time_online(series, 'cuda'):.3f} s")
+    print(f"cuda: {time_online(data, 'cuda'):.3f} s")
 ```
+
+`examples/benchmark_offline.py` times the offline detector at several lengths, and
+`examples/gpu_acceleration.py` compares the CPU with CUDA for the online one.
 
 ## Memory
 
-Both detectors keep a `T x T` table, so memory grows with the square of the
-series length whatever the device:
+The online and offline detectors keep tables that grow with the square of the
+series length `T`, on every device. The streaming detector does not.
 
-- online: `R` is `(T + 1) x (T + 1)` float32, 4 bytes per entry;
-- offline: `P` is `T x T` and the changepoint table `(T - 1) x (T - 1)`,
-  both float64, 8 bytes per entry, 16 bytes per `T²` together; the
-  changepoint step allocates temporaries of up to the same size again, so
-  budget for roughly twice that at peak.
+| Detector | Bytes | 10,000 points | 50,000 points |
+|---|---|---|---|
+| Online | `4 T²` | 0.4 GB | 10 GB |
+| Offline, at its peak | `48 T²` | 4.8 GB | 120 GB |
+| `offline_changepoint_marginals` | about `5 T²` up to 8,192 points (0.31 GB there), then proportional to `T` | under 0.1 GB | under 0.1 GB |
+| Streaming with `max_run_length=K` | proportional to `K` | constant | constant |
 
-```python
-for T in (1_000, 10_000, 50_000):
-    online_bytes = 4 * (T + 1) ** 2
-    offline_bytes = 8 * T**2 + 8 * (T - 1) ** 2
-    print(f"T={T:>6}: online R {online_bytes / 1e9:6.2f} GB, offline tables {offline_bytes / 1e9:6.2f} GB")
-```
-
-A 10 000-point series needs 0.4 GB for `R` and 1.6 GB for the offline tables;
-at 50 000 points the online detector alone needs 10 GB. There is no built-in
-chunking: splitting a series and running the detector on each piece changes
-the model (the prior restarts at every chunk boundary), so it is not a
-transparent memory optimization. For long series use
-`OnlineChangepointDetector` instead of `online_changepoint_detection`: it
-keeps one column of `R` rather than the whole matrix, and with
-`max_run_length=K` its memory is O(K) whatever the length of the stream
-(see "Streaming" in the README).
+On a 12 GB GPU, the offline detector ran 16,000 points and ran out of memory at
+17,000. For a longer series, use
+[`offline_changepoint_marginals`](usage.md#only-the-probability-at-each-position)
+if the probability of a change at each position is enough, or
+[`OnlineChangepointDetector`](usage.md#streaming). Do not split the series and run
+the detector on each piece, because the prior restarts at every cut.

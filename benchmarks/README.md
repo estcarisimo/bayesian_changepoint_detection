@@ -84,8 +84,17 @@ clone has none; `git fetch --tags`).
 
 ## Results
 
-Result files live in [`results/`](results/). The tables in the project
-README come from the file named there.
+Result files live in [`results/`](results/). The speed table in
+[`docs/performance.md`](../docs/performance.md) comes from
+`2026-11-05-apple-m1-cpu.json` (1.2.2) and `2026-09-23-apple-m1-cpu.json` (the
+older versions); `2026-12-18-intel-i5-5257u-cpu.json` is the same suite on the 1.3.0 code
+(`master` at 4151159 with the version bump uncommitted, hence `-dirty`) on an
+Intel i5-5257U, a different machine, so it is not a column of that table, and
+`2026-12-20-intel-i5-5257u-cpu.json` times the 1.3.1 code (`current`, the
+release branch with the version bump committed) against `v1.3.0` in one run on
+the same Intel machine. The
+CUDA table in [`docs/devices.md`](../docs/devices.md) comes
+from `2026-11-05-titan-xp-cuda.md`.
 
 ## Detection quality on real data (TCPD)
 
@@ -121,6 +130,7 @@ Mean over the 30 univariate series with a TCPDBench BOCPD score
 | this library, online, MAP segmentation (`viterbi_changepoints`), default | 0.694 | 0.637 |
 | this library, online, filtered MAP run length (`get_map_changepoints`), default | 0.571 | 0.566 |
 | this library, offline (`StudentT`, `const_prior(1/(n+1))`), default | **0.739** | **0.664** |
+| the same, probability read by `offline_changepoint_marginals` ([`results/2026-12-18-tcpd.json`](results/2026-12-18-tcpd.json)) | **0.739** | **0.664** |
 | TCPDBench BOCPD, oracle (best of 500 settings per series) | 0.890 | 0.789 |
 | this library, online, MAP segmentation, oracle | 0.887 | 0.791 |
 
@@ -137,6 +147,18 @@ What this shows:
   below the do-nothing baseline on whole-series segmentation: without
   hindsight, trends and slow drifts restart the run length repeatedly. For
   a finished series, use `viterbi_changepoints` or the offline detector.
+
+The offline detector is scored twice, with the marginal changepoint
+probability read from the changepoint table (`exp(Pcp).sum(0)`) and from
+`offline_changepoint_marginals`. The two are the same posterior quantity, and
+the report lists them per series so that a difference would show. In
+`results/2026-12-18-tcpd.json`, on all 31 series the detector runs on (the 30
+of the table plus the 2-D `run_log`, with `MultivariateT`): the probabilities
+differ by at most 3.2e-12, the changepoints are the same on 31 of 31, and so
+are F1 and cover on every series. The offline pass over the 31 series took
+4.6 s by the table and 2.2 s by the marginals (Intel i5-5257U, one run); the
+series are short (15 to 816 points), where the table costs
+least.
 
 The oracle rows use the best setting per series and metric, chosen on the
 evaluation data itself, so they are an upper bound, not an achievable score.

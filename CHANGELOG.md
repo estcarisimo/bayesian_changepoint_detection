@@ -6,6 +6,124 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.3.1] — 2026-12-20
+
+### Fixed
+
+- `offline_changepoint_detection` lost every row of `Pcp` after the first
+  when a likelihood gave some suffix of the data zero evidence
+  (`Q[t] = -inf` for some `0 < t < T - 1`, which needs segments of
+  probability exactly 0): the term of the recursion that divides by `Q[t]`
+  was evaluated as `-inf - (-inf)`, and the NaN wiped the row and all later
+  ones, so `exp(Pcp).sum(0)` came out too small. That term is now left out
+  of the sum, as it has no mass. The table is checked entry by entry
+  against an enumeration of all segmentations with impossible segments
+  (`tests/test_offline_zero_evidence.py`). No built-in likelihood produces
+  such a suffix; with them `Q`, `P` and `Pcp` are bitwise unchanged. (#127)
+
+### Changed
+
+- `offline_changepoint_detection` fills the rows of `Pcp` by products with
+  the transition matrix of the changepoints (Fearnhead 2006, section 2.1)
+  for series of 400 observations or more. Each row is a block-scaled product
+  in probability space. A column whose product cannot be shown exact to
+  rounding goes back to the log-space sum, so entries below `exp(-745)`
+  stay finite and keep their log values. `Q` and `P` are bitwise unchanged.
+  `Pcp` has the same finite entries as in 1.3.0, and its log values differ
+  by rounding, a few units in the last place of `|Q[0]|` (within 2e-11 on
+  standardized data). Shorter series, a series that requires a gradient, and the
+  legacy `truncate` rule are bitwise unchanged. The changepoint table is
+  checked against an enumeration of all segmentations
+  (`tests/test_offline_transition_rows.py`). On 157 real 1,440-point RTT
+  windows (Intel i5-5257U, 2 threads) the call takes a third of the CPU
+  time for standardized input (median wall time 4.0 s against 12.5 s) and less than
+  half for raw input, with identical detections. (#128)
+
+## [1.3.0] — 2026-12-18
+
+### Added
+
+- `offline_changepoint_marginals(data, prior_function, likelihood_model)`
+  returns the log posterior probability of a changepoint at each index, the
+  quantity `torch.exp(Pcp).sum(0)` reads off the table of
+  `offline_changepoint_detection`, without building the `[T, T]` tables `P`
+  and `Pcp`. Same model and same posterior (Fearnhead 2006): one backward
+  pass for `Q` (eq. 2) and one forward pass over the segments, in log space
+  and float64; the derivation is in the docstring. Proven against an
+  enumeration of all segmentations with independently computed segment
+  likelihoods, for every offline likelihood and three priors
+  (`tests/test_offline_marginals.py`); it agrees with `exp(Pcp).sum(0)` to
+  1.4e-11 on twenty real 1,440-point series. On those series (Intel
+  i5-5257U, 2 threads) it takes 0.46 s against 5.3 s (median; 0.44 to 0.57 s
+  against 4.1 to 7.1 s, so the time no longer depends on the data) and 13 MB
+  against 103 MB; at 5,760 points 3.1 to 3.6 s against 109 to 204 s and 149 MB
+  against 1.5 GB. Memory is about `5 T²` bytes up to 8,192 points and proportional
+  to `T` beyond: a 23,770-point series, which `offline_changepoint_detection`
+  would need 26 GB for, ran in 97 s within 10 MB. The outputs of
+  `offline_changepoint_detection` are unchanged.
+- `benchmarks/tcpd.py` scores the offline detector by both readouts of the
+  marginal probability (the table and `offline_changepoint_marginals`) and
+  reports their difference per series: the same changepoints, F1 and cover on
+  31 of 31 TCPD series, probabilities within 3.2e-12, means over the 30
+  univariate series 0.739 / 0.664 by either (`benchmarks/results/2026-12-18-tcpd.json`).
+
+### Fixed
+
+Found on the first run of the library on a CUDA GPU (TITAN Xp, torch
+2.14.1+cu126); none of these shows on the CPU-only CI.
+
+- `const_prior` returns its tensor on the requested device: `log_p` was
+  built on the CPU and expanded over the input, so a CUDA `t` came back on
+  the CPU. The detectors pass ints and were unaffected.
+- Online `MultivariateT.update_theta` forms the rank-one outer product with
+  a broadcast multiply instead of `torch.bmm`. torch 2.14+ routes `bmm` on
+  that shape to a Triton kernel on CUDA, which compiles C at run time and
+  fails with "Failed to find C compiler" on a machine without one. The
+  values are identical (maximum difference 0.0 in the run-length posterior
+  on 3 000-point series) and CPU timings are unchanged within noise.
+- The three online recursions (`online_changepoint_detection`,
+  `viterbi_changepoints`, `OnlineChangepointDetector`) move the hazard's
+  output to the detector's device, so a hazard built with its own `device=`
+  no longer raises "Expected all tensors to be on the same device" when it
+  differs from the likelihood's.
+- `negative_binomial_prior` pins its float64 scratch tensors to the CPU, so
+  it works under `torch.set_default_device("cuda")`.
+- `examples/gpu_acceleration.py` gives each warm-up run its own likelihood
+  (online likelihoods are single-use; reusing one crashed the first GPU
+  timing with a shape error) and its docstring says what it measures: at
+  the example's sizes the GPU is slower than the CPU.
+- `test_device_consistency` in `tests/test_integration.py` now carries the
+  `gpu` marker, so `pytest -m gpu` includes it.
+
+### Removed
+
+- The `gpu` extra in `pyproject.toml`: it asked for `torch[cuda]`, an extra
+  torch does not define, so it installed the default wheel.
+  `docs/installation.md` says how to pick a CUDA wheel instead.
+
+### Documentation
+
+- `docs/devices.md` publishes the first CUDA timings (NVIDIA TITAN Xp
+  against an Intel i7-8700, torch 2.14.1+cu126; issue #43) and corrects the
+  offline peak memory to the measured 48 bytes per `T²`. The full tables are
+  in `benchmarks/results/2026-11-05-titan-xp-cuda.md`.
+- The README is a short front page. Usage, the FAQ, devices and performance
+  live on the documentation site, each topic on one page.
+
+## [1.2.2] — 2026-11-05
+
+### Changed
+
+- `online_changepoint_detection` writes each posterior as a contiguous row
+  and transposes that matrix in place. This is about 21% less time at
+  5,000 points. `R` changes at float32 rounding level (largest difference
+  about 1.3e-6 absolute and 1.1e-5 relative) and no detection moved.
+- Online `StudentT.update_theta` keeps one prior column and stacks the
+  Normal-Gamma update, instead of allocating a new tensor for each of
+  `mu`, `kappa`, `alpha` and `beta` on every observation. The `*0`
+  hyperparameters are read once, at the first observation. The run-length
+  posterior is unchanged.
+
 ## [1.2.1] — 2026-09-23
 
 No code change: the library behaves exactly as 1.2.0.
