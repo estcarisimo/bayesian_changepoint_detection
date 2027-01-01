@@ -12,7 +12,7 @@ from typing import Callable, Optional, Union
 import torch
 
 from . import _rust_backend
-from ._rust_backend import check_backend, parse_model
+from ._rust_backend import check_backend, parse_model, parse_offline_model
 from .device import ensure_tensor, get_device
 from .offline_likelihoods import BaseLikelihood as OfflineLikelihood
 from .online_likelihoods import BaseLikelihood as OnlineLikelihood
@@ -44,6 +44,78 @@ _LEFT_OUT_MARGIN = 37.0
 # measured peak, temporaries included, is about 310 MB), and
 # evaluates them twice beyond.
 _MARGINALS_CACHE_BYTES = 2**28
+
+
+def _log_run_length_update(
+    log_posterior: torch.Tensor,
+    pred_log_probs: torch.Tensor,
+    H: torch.Tensor,
+    index: int,
+    keep: Optional[int] = None,
+) -> torch.Tensor:
+    """
+    One observation of the run-length recursion, on logarithms.
+
+    Adams & MacKay (2007), algorithm 1, steps 4 to 7. With ``P(r)`` the
+    posterior before the observation ``x``:
+    growth ``P'(r + 1) = P(r) p(x | r) (1 - H(r))``, changepoint
+    ``P'(0) = sum_r P(r) p(x | r) H(r)``, then ``P'`` is divided by its sum.
+    A product is a sum of logarithms and each sum is a log-sum-exp, so
+    a density below the float32 range of probabilities (about ``exp(-103)``)
+    keeps its run length in the recursion.
+
+    Parameters
+    ----------
+    log_posterior : torch.Tensor
+        ``log P(r)`` for run lengths ``0 .. n - 1``.
+    pred_log_probs : torch.Tensor
+        ``log p(x | r)`` for the same run lengths.
+    H : torch.Tensor
+        Hazard probabilities for the same run lengths.
+    index : int
+        Number of observations before ``x``, for the error message.
+    keep : int or None
+        If given, only run lengths ``0 .. keep - 1`` are kept and normalized.
+
+    Returns
+    -------
+    torch.Tensor
+        ``log P'(r)`` for run lengths ``0 .. n``, or ``0 .. keep - 1``.
+
+    Raises
+    ------
+    ValueError
+        If the sum of the kept ``P'`` is zero, infinite or NaN. The range
+        of ``H`` is not checked: a value outside ``[0, 1]`` raises only
+        where it makes a kept entry NaN.
+    """
+    # A log density of -5000 is a float32 with steps of 5e-4, which adding
+    # log P(r) to it would round to. Only differences of log densities
+    # matter, and the differences to the largest are small numbers. The
+    # state keeps its dtype if a likelihood returns another one.
+    relative = pred_log_probs - pred_log_probs.max()
+    joint = log_posterior + relative.to(log_posterior.dtype)
+    # Each sum is taken on its terms divided by the largest, which is
+    # logsumexp written out: on vectors this short, torch.logsumexp costs
+    # more than the rest of the step. The hazard is inside the terms, so
+    # the largest is one that the hazard keeps. Where the hazard is zero for
+    # every run length, the clamp makes the sum -inf and not NaN.
+    terms = joint + torch.log(H)
+    peak = terms.max().clamp(min=torch.finfo(terms.dtype).min)
+    changepoint = peak + torch.log(torch.exp(terms - peak).sum())
+    new = torch.cat([changepoint.reshape(1), joint + torch.log1p(-H)])
+    if keep is not None:
+        new = new[:keep]
+    peak = new.max()
+    total = (peak + torch.log(torch.exp(new - peak).sum())).item()
+    if not math.isfinite(total):
+        raise ValueError(
+            "no run length has a finite, positive probability after "
+            f"observation {index}: its predictive density is zero or not "
+            "finite under every run length that is kept, or the hazard is "
+            "not a probability"
+        )
+    return new - total
 
 
 def _nan_to_neg_inf(x: torch.Tensor) -> torch.Tensor:
@@ -206,6 +278,37 @@ def _validate_data(data: torch.Tensor, likelihood_model) -> torch.Tensor:
     return data
 
 
+def _requested_device(
+    device: Optional[Union[str, torch.device]], likelihood_model
+) -> torch.device:
+    """The device the caller asked for: the likelihood's unless one is given.
+
+    Following the likelihood, as the online detector does, means that opting
+    into an accelerator once (on the likelihood) is enough.
+    """
+    if device is None and hasattr(likelihood_model, "device"):
+        device = likelihood_model.device
+    return get_device(device)
+
+
+def _rust_offline_inputs(
+    data: torch.Tensor,
+    prior_function: Callable[[int], float],
+    likelihood_model,
+    device: Optional[Union[str, torch.device]],
+) -> tuple[torch.Tensor, torch.Tensor, tuple]:
+    """The arguments of an offline function for ``backend="rust"``: the
+    validated data, the log prior mass of the lengths ``1 .. T - 1`` and the
+    likelihood. Raises what the Torch backend raises for bad data or a bad
+    prior, and ``ValueError`` for what the extension does not support."""
+    device = _requested_device(device, likelihood_model)
+    read_likelihood = parse_offline_model(likelihood_model, device)
+    data = _validate_data(ensure_tensor(data, device=device), likelihood_model)
+    n = data.shape[0]
+    g, _ = _log_length_prior(prior_function, n, device)
+    return data, g[1:n], read_likelihood(data)
+
+
 def _offline_device(
     device: Optional[Union[str, torch.device]], likelihood_model
 ) -> torch.device:
@@ -215,11 +318,7 @@ def _offline_device(
     falls back to the CPU with a warning (attributed to the caller of the
     public function).
     """
-    # Follow the likelihood when no device is given, as the online detector
-    # does, so opting into an accelerator once (on the likelihood) is enough.
-    if device is None and hasattr(likelihood_model, "device"):
-        device = likelihood_model.device
-    device = get_device(device)
+    device = _requested_device(device, likelihood_model)
     if device.type == "mps":
         warnings.warn(
             "MPS does not support float64; running offline changepoint "
@@ -263,6 +362,8 @@ def offline_changepoint_detection(
     likelihood_model: OfflineLikelihood,
     truncate: float = float("-inf"),
     device: Optional[Union[str, torch.device]] = None,
+    *,
+    backend: str = "torch",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Offline Bayesian changepoint detection using dynamic programming.
@@ -298,6 +399,13 @@ def offline_changepoint_detection(
     device : str, torch.device, or None, optional
         Device to place tensors on; defaults to the likelihood's device
         (the CPU unless the likelihood was built elsewhere).
+    backend : {"torch", "rust"}, optional
+        ``"torch"`` (default) runs the recursion on Torch tensors. ``"rust"``
+        (experimental) runs it in the extension module
+        ``bayesian_changepoint_rust``, on the CPU, for
+        ``offline_likelihoods.StudentT`` on univariate data or
+        ``offline_likelihoods.MultivariateT``, with any ``prior_function``.
+        See Notes.
 
     Returns
     -------
@@ -317,14 +425,12 @@ def offline_changepoint_detection(
     --------
     >>> import torch
     >>> from functools import partial
-    >>> from bayesian_changepoint_detection import (
-    ...     offline_changepoint_detection, const_prior, StudentT
-    ... )
+    >>> import bayesian_changepoint_detection as bcpd
     >>>
     >>> data = torch.randn(100)
-    >>> prior_func = partial(const_prior, p=0.01)
-    >>> likelihood = StudentT()
-    >>> Q, P, Pcp = offline_changepoint_detection(data, prior_func, likelihood)
+    >>> prior_func = partial(bcpd.const_prior, p=0.01)
+    >>> likelihood = bcpd.offline_likelihoods.StudentT()
+    >>> Q, P, Pcp = bcpd.offline_changepoint_detection(data, prior_func, likelihood)
     >>>
     >>> # Get changepoint probabilities
     >>> changepoint_probs = torch.exp(Pcp).sum(0)
@@ -373,16 +479,64 @@ def offline_changepoint_detection(
     term in ``G``; none of that is visible with ``const_prior``, all of it is
     with the geometric and negative binomial priors.
 
+    **What differs with** ``backend="rust"``. The return values have the same
+    types, dtypes and shapes, and the same entries are finite, those below
+    ``exp(-745)`` included. Log values differ by rounding: by at most 2.6e-11
+    on a benchmark series of 2,000 points, where ``|Q[0]|`` is 2,883. On a
+    series with level shifts of 300 standard deviations they differ by
+    9.2e-9, because the prefix sums of both backends lose digits there.
+    With ``MultivariateT`` the two numbers are 1.4e-11, on 1,000 points of
+    5 dimensions, and 1.9e-8. Otherwise:
+
+    - Every length takes the row products, where Torch takes them from 400
+      observations.
+    - ``prior_function`` is called once per length, as in Torch. A value that
+      is NaN raises ``ValueError``.
+    - A likelihood prior with ``alpha0``, ``beta0`` or ``kappa0`` that is not
+      positive and finite, or with ``mu0`` not finite, raises ``ValueError``.
+      So does a series whose squared distances to its mean overflow float64.
+      Torch checks none of these inputs: depending on the input it raises
+      a math domain error or returns NaN, ``inf`` or ``-inf``.
+    - For ``MultivariateT``, a ``dof0`` at or below ``dims - 1``, a
+      ``kappa0`` that is not positive and finite, a ``mu0`` that is not
+      finite and a ``Psi0`` that is not symmetric and positive definite
+      raise ``ValueError``. So do a ``mu0`` that holds neither one value nor
+      ``dims`` and a ``Psi0`` of another shape than ``[dims, dims]``, which
+      Torch broadcasts.
+    - For ``MultivariateT``, the scatter matrix of a segment is a sum of
+      terms of rank one and not a difference of prefix sums, so it cannot
+      come out indefinite, and nothing replaces the projection that Torch
+      then applies. With a regime at 1e8 next to one at 0, the segment log
+      likelihoods of Rust stay within 3.9e-8 nats of exact arithmetic,
+      which is 4.4e-11 of their value, and those of Torch are off by 30
+      to 51 nats.
+    - ``likelihood_model`` is read and not updated: no statistics are cached
+      on it.
+    - A finite ``truncate``, data that require a gradient, multivariate
+      data for ``StudentT``, any other likelihood and any device but the
+      CPU raise ``ValueError``. An MPS request is not moved to the CPU. A
+      missing extension raises ``ImportError``. Nothing falls back to Torch.
+
     References
     ----------
     Fearnhead, P. (2006). Exact and efficient Bayesian inference for multiple
     changepoint problems. Statistics and Computing, 16(2), 203-213.
     """
+    check_backend(backend)
+    legacy_truncation = math.isfinite(truncate)
+    if backend == "rust":
+        if legacy_truncation:
+            raise ValueError(
+                'backend="rust" computes the exact sum; leave truncate at its '
+                "default (-inf)"
+            )
+        return _rust_backend.offline_changepoint_detection(
+            *_rust_offline_inputs(data, prior_function, likelihood_model, device)
+        )
     device = _offline_device(device, likelihood_model)
     data = ensure_tensor(data, device=device)
     dtype = torch.float64
 
-    legacy_truncation = math.isfinite(truncate)
     if legacy_truncation:
         warnings.warn(
             "offline_changepoint_detection(truncate=...) is deprecated: the "
@@ -504,6 +658,8 @@ def offline_changepoint_marginals(
     prior_function: Callable[[int], float],
     likelihood_model: OfflineLikelihood,
     device: Optional[Union[str, torch.device]] = None,
+    *,
+    backend: str = "torch",
 ) -> torch.Tensor:
     """
     Log posterior probability of a changepoint at each index (offline).
@@ -533,6 +689,11 @@ def offline_changepoint_marginals(
     device : str, torch.device, or None, optional
         Device to place tensors on; defaults to the likelihood's device
         (the CPU unless the likelihood was built elsewhere).
+    backend : {"torch", "rust"}, optional
+        ``"torch"`` (default) runs the two passes on Torch tensors.
+        ``"rust"`` (experimental) runs them in the extension module
+        ``bayesian_changepoint_rust``, under the conditions and with the
+        differences that ``offline_changepoint_detection`` lists. See Notes.
 
     Returns
     -------
@@ -550,14 +711,12 @@ def offline_changepoint_marginals(
     --------
     >>> import torch
     >>> from functools import partial
-    >>> from bayesian_changepoint_detection import (
-    ...     offline_changepoint_marginals, const_prior, offline_likelihoods
-    ... )
+    >>> import bayesian_changepoint_detection as bcpd
     >>>
     >>> data = torch.randn(100)
-    >>> prior_func = partial(const_prior, p=1 / 101)
-    >>> log_marginals = offline_changepoint_marginals(
-    ...     data, prior_func, offline_likelihoods.StudentT()
+    >>> prior_func = partial(bcpd.const_prior, p=1 / 101)
+    >>> log_marginals = bcpd.offline_changepoint_marginals(
+    ...     data, prior_func, bcpd.offline_likelihoods.StudentT()
     ... )
     >>> detected_changepoints = torch.where(log_marginals.exp() > 0.5)[0]
 
@@ -621,11 +780,24 @@ def offline_changepoint_marginals(
     evidence ``Q``, the segment table ``P`` (``segment_statistics`` needs
     it) or the distribution of the ``j``-th changepoint.
 
+    With ``backend="rust"`` the forward pass always evaluates the likelihood
+    a second time, so the memory is O(T) at every length. It also leaves out
+    of each sum the terms that are ``exp(-50)`` times the sum so far. ``T``
+    such terms change a log value by at most ``2e-22 T``, which is below its
+    rounding. The log marginals of the two backends differ by at most
+    2.7e-12 on benchmark series: ``StudentT`` up to 4,000 points and
+    ``MultivariateT`` on 5 dimensions up to 1,000.
+
     References
     ----------
     Fearnhead, P. (2006). Exact and efficient Bayesian inference for multiple
     changepoint problems. Statistics and Computing, 16(2), 203-213.
     """
+    check_backend(backend)
+    if backend == "rust":
+        return _rust_backend.offline_changepoint_marginals(
+            *_rust_offline_inputs(data, prior_function, likelihood_model, device)
+        )
     device = _offline_device(device, likelihood_model)
     data = ensure_tensor(data, device=device)
     dtype = torch.float64
@@ -720,8 +892,9 @@ def online_changepoint_detection(
         ``"torch"`` (default) runs the recursion on Torch tensors. ``"rust"``
         (experimental) runs it in the extension module
         ``bayesian_changepoint_rust``, on the CPU, for
-        ``partial(constant_hazard, lam)`` with ``online_likelihoods.StudentT``.
-        See Notes.
+        ``partial(bcpd.constant_hazard, lam)`` with the ``StudentT``,
+        ``NormalKnownVariance``, ``Poisson`` or ``MultivariateT`` of
+        ``online_likelihoods``. See Notes.
 
     Returns
     -------
@@ -737,32 +910,47 @@ def online_changepoint_detection(
         ``changepoint_probabilities`` gives a calibrated probability per
         position at a chosen detection lag.
 
+    Raises
+    ------
+    ValueError
+        If, after an observation, no run length has a finite, positive
+        probability: its predictive density is zero or not finite under
+        every run length. An observation does that if its squared distance
+        to the mean overflows float32 (with ``StudentT`` and ``beta=0.1``,
+        a distance of about 1e19), and so does a prior that is no
+        distribution. Up to 1.3.1 the posterior was zeros or NaN from that
+        column on. A hazard value outside ``[0, 1]`` is not checked for,
+        and raises the same error where it makes a probability NaN.
+
     Examples
     --------
     >>> import torch
     >>> from functools import partial
-    >>> from bayesian_changepoint_detection import (
-    ...     online_changepoint_detection, constant_hazard, StudentT,
-    ...     get_map_changepoints, changepoint_probabilities,
-    ... )
+    >>> import bayesian_changepoint_detection as bcpd
     >>>
     >>> _ = torch.manual_seed(0)
     >>> data = torch.cat([torch.randn(80), torch.randn(80) + 5])
-    >>> hazard_func = partial(constant_hazard, 100)  # Expected run length = 100
-    >>> likelihood = StudentT(alpha=0.1, beta=0.01, kappa=1, mu=0, device="cpu")
-    >>> R, map_run_lengths = online_changepoint_detection(
+    >>> hazard_func = partial(bcpd.constant_hazard, 100)  # Expected run length = 100
+    >>> likelihood = bcpd.online_likelihoods.StudentT(
+    ...     alpha=0.1, beta=0.01, kappa=1, mu=0, device="cpu"
+    ... )
+    >>> R, map_run_lengths = bcpd.online_changepoint_detection(
     ...     data, hazard_func, likelihood, device="cpu"
     ... )
-    >>> get_map_changepoints(R)
+    >>> bcpd.get_map_changepoints(R)
     tensor([80])
-    >>> changepoint_probabilities(R, lag=10)[80] > 0.85
+    >>> bcpd.changepoint_probabilities(R, lag=10)[80] > 0.85
     tensor(True)
 
     Notes
     -----
     This algorithm has O(T^2) time complexity but is naturally online and can
-    process streaming data. The run length distribution is normalized at each
-    step for numerical stability.
+    process streaming data. The recursion (Adams & MacKay 2007, algorithm 1)
+    runs on log probabilities in float32 and normalizes each column, and
+    ``R`` holds their exponentials. A predictive density below the float32
+    range of probabilities (about ``exp(-103)``) therefore keeps its run
+    length in the recursion. Up to 1.3.1 the recursion multiplied
+    probabilities, and such a density made the posterior zeros or wrong.
 
     **Why the second return value is a run length and not a probability.**
     Under the Adams & MacKay recursion the posterior probability of run
@@ -778,20 +966,27 @@ def online_changepoint_detection(
 
     **What differs with** ``backend="rust"``. The return values have the same
     types, dtypes and shapes. Probabilities differ by float32 rounding, which
-    grows with the run length: by 1.1e-5 on a benchmark series of 1,000
-    points, and by 7.5e-5 on one of 5,000. Otherwise:
+    grows with the run length: by 9.5e-6 on a benchmark series of 1,000
+    points, and by 7.2e-5 on one of 5,000. Otherwise:
 
-    - The recursion runs on logarithms, so an outlier whose predictive
-      densities are below the float32 range keeps a correct posterior. In
-      Torch, the posterior is all zeros from that column on if every density
-      underflows. If only some do, it still sums to 1 but can be wrong.
     - A prior with ``alpha``, ``beta`` or ``kappa`` that is not positive and
-      finite, or with ``mu`` not finite, raises ``ValueError``. Torch returns
-      NaN or zeros.
-    - An observation raises ``ValueError`` if its squared distance to the
-      mean, divided by ``beta``, overflows float32 for every run length. With
-      ``beta=0.1`` that distance is about 1e19, and a smaller ``beta`` lowers
-      it. Torch returns zeros.
+      finite, or with ``mu`` not finite, raises ``ValueError`` before any
+      observation. Torch does not check the prior and raises at the first
+      observation whose densities are not finite.
+    - For ``MultivariateT`` the same holds for ``dof0`` at or below
+      ``dims - 1`` and for a ``scale_inv0`` that is not positive definite,
+      where Torch adds jitter and runs, or raises ``LinAlgError``. Rust
+      updates the Cholesky factor of each run length, so it adds no jitter
+      and raises no ``LinAlgError`` later in the series, as Torch can.
+    - ``NormalKnownVariance`` and ``Poisson`` also raise ``ValueError`` for a
+      parameter that is not finite, and ``NormalKnownVariance`` for a
+      ``variance`` or a ``prior_variance`` whose reciprocal is outside
+      float32. The classes accept those.
+    - The ``Poisson`` density is computed in float64 and then rounded. Torch
+      computes it in float32, where two ``lgamma`` terms cancel, so the
+      backends differ by more: up to 8.2e-4 on a benchmark series of 5,000
+      counts. A value
+      that is not a count raises ``ValueError`` that names its position.
     - ``likelihood_model`` is read and not updated.
     - Any other hazard, likelihood or device raises ``ValueError``, and a
       missing extension raises ``ImportError``. Neither falls back to Torch.
@@ -823,18 +1018,15 @@ def online_changepoint_detection(
     # Rows, not columns: each posterior write is then contiguous.
     R_by_time = torch.zeros(T + 1, T + 1, device=device, dtype=torch.float32)
     R_by_time[0, 0] = 1.0  # Initially, run length is 0 with probability 1
-    posterior = R_by_time[0, :1]
+    # The recursion keeps log probabilities. R stores their exponentials.
+    log_posterior = torch.zeros(1, device=device, dtype=torch.float32)
 
     # Process each data point sequentially
     for t in range(T):
         x = data[t]  # a scalar for [T] data, a [D] vector for [T, D]
 
-        # Evaluate predictive probabilities under current parameters
-        # This gives us p(x_t | x_{1:t-1}, r_{t-1}) for all possible run lengths
+        # log p(x_t | x_{1:t-1}, r_{t-1}) for all possible run lengths
         pred_log_probs = likelihood_model.pdf(x)
-
-        # Convert to probabilities (but keep in log space for stability)
-        pred_probs = torch.exp(pred_log_probs)
 
         # Evaluate hazard function for current run lengths
         run_lengths = torch.arange(t + 1, device=device, dtype=torch.float32)
@@ -845,23 +1037,9 @@ def online_changepoint_detection(
             hazard_function(run_lengths), dtype=torch.float32, device=device
         )
 
-        # Growth, for the returned matrix R (column t + 1 is this row):
-        # R[r + 1, t + 1] = R[r, t] * p(x_t | r) * (1 - H(r)).
-        # The code writes that into posterior[1:] of row t + 1.
-        weighted = posterior * pred_probs
-        posterior = R_by_time[t + 1, : t + 2]
-        posterior[1:] = weighted * (1 - H)
-
-        # Changepoint mass at run length 0 of the same returned column:
-        # R[0, t + 1] = sum_r R[r, t] * p(x_t | r) * H(r).
-        # The code writes that sum into posterior[0].
-        posterior[0] = torch.sum(weighted * H)
-
-        # Normalize run length probabilities for numerical stability.
-        # Keep `total_prob` a tensor.
-        total_prob = torch.sum(posterior)
-        if total_prob > 0:
-            posterior[:] = posterior / total_prob
+        # Column t + 1 of the returned matrix R is row t + 1 here.
+        log_posterior = _log_run_length_update(log_posterior, pred_log_probs, H, t)
+        R_by_time[t + 1, : t + 2] = torch.exp(log_posterior)
 
         # Update likelihood model parameters with new observation
         likelihood_model.update_theta(x, t=t)
@@ -904,7 +1082,8 @@ def changepoint_probabilities(R: torch.Tensor, lag: int = 10) -> torch.Tensor:
 
     Examples
     --------
-    >>> probs = changepoint_probabilities(R, lag=10)
+    >>> import bayesian_changepoint_detection as bcpd
+    >>> probs = bcpd.changepoint_probabilities(R, lag=10)
     >>> detected = torch.where(probs > 0.5)[0]
     """
     if lag < 0 or lag >= R.shape[0]:
@@ -949,8 +1128,11 @@ def get_map_changepoints(
 
     Examples
     --------
-    >>> R, map_run_lengths = online_changepoint_detection(data, hazard_func, likelihood)
-    >>> get_map_changepoints(R)
+    >>> import bayesian_changepoint_detection as bcpd
+    >>> R, map_run_lengths = bcpd.online_changepoint_detection(
+    ...     data, hazard_func, likelihood
+    ... )
+    >>> bcpd.get_map_changepoints(R)
     """
     if threshold is not None:
         warnings.warn(
@@ -1009,7 +1191,8 @@ def compute_run_length_posterior(
 
     Examples
     --------
-    >>> posterior = compute_run_length_posterior(data, hazard_func, likelihood)
+    >>> import bayesian_changepoint_detection as bcpd
+    >>> posterior = bcpd.compute_run_length_posterior(data, hazard_func, likelihood)
     >>> # Most likely run length at each time
     >>> map_run_lengths = torch.argmax(posterior, dim=0)
     """
@@ -1060,13 +1243,13 @@ def viterbi_changepoints(
     --------
     >>> import torch
     >>> from functools import partial
-    >>> from bayesian_changepoint_detection import (
-    ...     viterbi_changepoints, constant_hazard, StudentT,
-    ... )
+    >>> import bayesian_changepoint_detection as bcpd
     >>> _ = torch.manual_seed(0)
     >>> data = torch.cat([torch.randn(80), torch.randn(80) + 5])
-    >>> run_lengths, changepoints = viterbi_changepoints(
-    ...     data, partial(constant_hazard, 100), StudentT(0.1, 0.01, 1, 0, device="cpu"),
+    >>> run_lengths, changepoints = bcpd.viterbi_changepoints(
+    ...     data,
+    ...     partial(bcpd.constant_hazard, 100),
+    ...     bcpd.online_likelihoods.StudentT(0.1, 0.01, 1, 0, device="cpu"),
     ...     device="cpu",
     ... )
     >>> changepoints

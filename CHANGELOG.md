@@ -8,27 +8,93 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `backend="rust"` on `offline_changepoint_detection` and
+  `offline_changepoint_marginals` accepts `offline_likelihoods.MultivariateT`
+  (experimental). `bcpd` gains `SegmentMultivariateT`, the Normal-Wishart
+  marginal likelihood of Murphy (2007), eq. 266, which Xuan and Murphy (2007)
+  use for segments. A row of segments keeps the Cholesky factor of the scale
+  matrix and adds one term of rank one per observation, so the model takes no
+  prefix sums and its scatter matrix cannot come out indefinite. Its tests
+  compare it with `scipy`, with exact rational arithmetic at offsets up to
+  1e10, with an enumeration of all segmentations and with Torch. Torch results
+  do not change. "On the Rust backend" in `docs/usage.md` lists the
+  differences, and
+  `benchmarks/results/2026-12-30-intel-i5-5257u-rust-backend-offline-multivariate.md`
+  has the timings.
+- `benchmarks/rust_backend.py` times the workloads `offline_mv` and
+  `marginals_mv`, on 5 dimensions.
+- `backend="rust"` on both online detectors accepts
+  `online_likelihoods.NormalKnownVariance` and `online_likelihoods.Poisson`
+  (experimental). `bcpd` gains `NormalKnownVariance`, the Normal-Normal
+  model of Murphy (2007), eq. 20, 24 and 36, and `Poisson`, the Gamma-Poisson
+  model with the negative-binomial predictive of Gelman et al. (2013),
+  section 2.6. `Poisson` computes its density in float64, and a value that is
+  not a count raises `ValueError` and leaves the detector unchanged. Their
+  tests compare them with `scipy`, with an enumeration of all segmentations,
+  with a float64 recursion at offsets up to 1e10 and with Torch. Torch
+  results do not change. The Rust detector now subtracts the largest log
+  density of an observation before it adds the hazard, so a prior far from
+  the data no longer hides the hazard in float32; the Rust probabilities of
+  `StudentT` and `MultivariateT` move by rounding, with the same MAP run
+  lengths on the benchmark series. "Rust backend" in `docs/usage.md` lists the
+  differences, and
+  `benchmarks/results/2026-12-30-intel-i5-5257u-rust-backend-scalar.md` has
+  the timings.
+- `benchmarks/rust_backend.py` times the workloads `online`, `update` and
+  `update_many` with the suffixes `_normal` and `_poisson`, and
+  `benchmarks/workloads.py` gains `make_counts`.
+- `backend="rust"` on both online detectors accepts
+  `online_likelihoods.MultivariateT` (experimental). `bcpd` gains
+  `MultivariateT`, the Normal-Wishart model with the multivariate Student-t
+  predictive of Murphy (2007), eq. 258. Each run length keeps the Cholesky
+  factor of its inverse scale matrix and updates it with plane rotations. Its
+  tests compare it with `scipy`, with exact rational arithmetic at offsets up
+  to 1e10, with an enumeration of all segmentations and with Torch. Torch
+  results do not change. "Rust backend" in `docs/usage.md` lists the
+  differences, and
+  `benchmarks/results/2026-12-30-intel-i5-5257u-rust-backend-multivariate.md`
+  has the timings.
+- `benchmarks/rust_backend.py` times the workloads `online_mv`, `update_mv`
+  and `update_many_mv`, on 5 dimensions.
 - `backend="rust"` on `online_changepoint_detection` and
   `OnlineChangepointDetector` (experimental): the recursion runs in a
   compiled extension module, for `partial(constant_hazard, lam)` with the
   univariate `online_likelihoods.StudentT`, on the CPU. The default stays
   `backend="torch"`. The extension is a separate distribution that you build
-  from `rust/bcp-py`, and it is not published. The dependencies of this
+  from `libbcpd/python`, and it is not published. The dependencies of this
   package do not change. "Rust backend" in `docs/usage.md` says how to build
   it and how the backends differ.
+- `backend="rust"` on `offline_changepoint_detection` and
+  `offline_changepoint_marginals` (experimental, keyword-only, default
+  `"torch"`): the recursions of Fearnhead (2006) run in the extension module,
+  in float64 and in log space, for a univariate `offline_likelihoods.StudentT`
+  with any prior function, on the CPU. The tables have the same finite
+  entries as on Torch, those below `exp(-745)` included, and log values
+  differ by at most 2.6e-11 on a benchmark series of 2,000 points. Default
+  results do not change. "On the Rust backend" in `docs/usage.md` lists the
+  differences, and
+  `benchmarks/results/2026-12-29-intel-i5-5257u-rust-backend-offline.md` has the
+  timings.
+- `bcpd` gains the offline recursions: `offline_changepoint_detection`,
+  `offline_changepoint_marginals`, the trait `SegmentLikelihood` with
+  `SegmentStudentT`, and `LengthPrior`. Its tests compare them with `scipy`,
+  with exact rational sums, with an enumeration of all segmentations and with
+  the Torch tables.
+- `benchmarks/rust_backend.py` times the workloads `offline` and `marginals`,
+  and `--workloads` selects a subset.
 - `OnlineChangepointDetector.update_many(data)`, on both backends, processes
   a series and returns the MAP run length after each observation.
 - `benchmarks/rust_backend.py` times the two backends in alternating runs. Its
   first results are in
   `benchmarks/results/2026-12-29-intel-i5-5257u-rust-backend.md`.
-- `rust/`: a Cargo workspace with the crate `bcp-core`, a Rust
+- `libbcpd/`: a Cargo workspace with the crate `bcpd`, a Rust
   implementation of the online detector (Adams & MacKay 2007) with the
   univariate Student-t likelihood, in `f32` or `f64`. It has the semantics
   of `online_changepoint_detection` and `OnlineChangepointDetector`
   (`max_run_length` included) and runs the recursion in log space. The
   crate is experimental and not published. Its tests compare it with `scipy`, with
   an enumeration of all segmentations, with the NumPy references and with
-  the Torch detectors (`rust/README.md`).
+  the Torch detectors (`libbcpd/README.md`).
 - `benchmarks/performance.py` records the import time, the streaming latency
   per observation (p50, p95, p99), the load during each run, and who chose the
   thread count. `--rerun` repeats the cases that other processes disturbed. The
@@ -36,6 +102,52 @@ All notable changes to this project are documented here. The format follows
 - `benchmarks/profile_detectors.py` separates arithmetic from tensor overhead.
   Timings and a profile of 1.3.1 on an Intel i5-5257U are in
   `benchmarks/results/2026-12-29-*`.
+
+### Changed
+
+- The examples in `README.md`, `docs/`, the docstrings and `examples/` import
+  the library as `import bayesian_changepoint_detection as bcpd` and call
+  `bcpd.online_changepoint_detection`, `bcpd.online_likelihoods.StudentT` and
+  so on. The API and the runtime messages do not change.
+- The Cargo workspace of the Rust core moved from `rust/` to `libbcpd/`. The
+  crate `bcp-core` is now `bcpd` in `libbcpd/core`, and `bcp-py` is
+  `bcpd-python` in `libbcpd/python`. Rust code that depends on the core
+  imports `bcpd` where it imported `bcp_core`. Build the extension with
+  `pip install ./libbcpd/python`. The extension module
+  `bayesian_changepoint_rust`, its distribution `bayesian-changepoint-rust`
+  and the Python API do not change.
+- `online_changepoint_detection` and `OnlineChangepointDetector` run the
+  recursion of Adams & MacKay (2007) on float32 log probabilities. Up to
+  1.3.1 they multiplied float32 probabilities, and a predictive density
+  below about `exp(-103)` became 0:
+  - When every density of an observation was that small, `R` was zeros from
+    that column on, and `get_map_changepoints` reported every later index.
+    A jump of 300 noise standard deviations under a confident `StudentT`
+    prior does it, and so do counts above 150 under the default `Poisson()`
+    and data near 100 under the default `NormalKnownVariance()`.
+  - When only some were, the column summed to 1 on the wrong run lengths.
+    With one outlier of 25 standard deviations in 300 points, a probability
+    was off by 0.996 and the MAP run length was wrong in 149 of 301 columns.
+
+  Results on such series change and now agree with a float64 recursion for
+  every online likelihood (`tests/test_online_underflow.py`). Other results
+  change by float32 rounding: by at most 1.5e-5 on the benchmark series of
+  250 to 5,000 points and 3.1e-6 on the 31 TCPD series, with the same MAP
+  run lengths and the same detected changepoints. `R`,
+  `run_length_posterior` and the other return values keep their types,
+  dtypes and shapes. The step makes more passes over the run lengths, so it
+  is slower: on an Intel i5-5257U with one thread, 15% on 1,000 points,
+  27% on 5,000, 6% with `MultivariateT(dims=5)` on 1,000, and 22% per
+  streaming update with `max_run_length=1000`.
+- `online_changepoint_detection` and `OnlineChangepointDetector.update`
+  raise `ValueError` when, after an observation, no run length has a finite,
+  positive probability, as `backend="rust"` does. They returned zeros or NaN.
+  It happens when the squared distance of an observation to the mean
+  overflows float32 under every run length, with a prior that is no
+  distribution, and with `lam=inf` once the stream is longer than
+  `max_run_length`. The streaming detector stays as it was before the call.
+  A detector that 1.3.1 pickled after such a column holds zeros and raises
+  at every update: create a new one.
 
 ## [1.3.1] — 2026-12-20
 

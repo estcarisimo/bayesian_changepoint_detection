@@ -5,9 +5,10 @@ The other online tests run once per backend through the ``backend`` fixture.
 This file holds what concerns the Rust backend alone. ``cargo test`` proves
 the kernel against scipy, an enumeration and NumPy references. Here the
 ``behavior`` tests compare the two backends, call by call, on the benchmark
-series and on the edge cases of ``rust/bcp-core/tests/fixtures``. The ``math``
-test compares with a float64 NumPy recursion on a series whose densities
-leave the float32 range.
+series and on the edge cases of ``libbcpd/core/tests/fixtures``. The ``math``
+tests compare with a float64 NumPy recursion on series whose densities
+leave the float32 range. ``tests/test_online_underflow.py`` does the same
+for the Torch backend.
 """
 
 import signal
@@ -38,12 +39,19 @@ from benchmarks.workloads import make_data
 from tests._backends import needs_rust
 from tests._reference_bocpd import reference_mv_bocpd
 
-FIXTURES = Path(__file__).parent.parent / "rust" / "bcp-core" / "tests" / "fixtures"
+FIXTURES = Path(__file__).parent.parent / "libbcpd" / "core" / "tests" / "fixtures"
 
 # Largest absolute difference of a posterior probability between the backends,
 # by dtype of the input. The state is float32 on both sides either way.
-# Measured on the series below: 1.1e-5 and 1.8e-5.
+# Measured on the series below: 1.3e-5 and 1.7e-5.
 TOLERANCE = {torch.float64: 5e-5, torch.float32: 5e-5}
+# On `underflow` with the bound, the retained mass that both backends divide
+# by is small. Measured: 6.4e-5.
+UNDERFLOW_TOLERANCE = 2e-4
+
+
+def tolerance(name, dtype):
+    return UNDERFLOW_TOLERANCE if name == "underflow" else TOLERANCE[dtype]
 
 
 def fixture(name):
@@ -73,6 +81,7 @@ SERIES = {
     "offset-1e10": lambda: from_fixture("torch_offset_1e10"),
     "length-1": lambda: from_fixture("torch_length_1"),
     "constant": lambda: from_fixture("torch_constant"),
+    "underflow": lambda: from_fixture("torch_underflow"),
 }
 
 
@@ -108,7 +117,7 @@ def test_batch_agrees_with_torch(name, dtype):
         assert actual.device == expected.device
         assert actual.is_contiguous()
     difference = (R - R_rust).abs().max().item()
-    assert difference <= TOLERANCE[dtype], difference
+    assert difference <= tolerance(name, dtype), difference
     # Exactly zero where the run length is impossible.
     assert torch.equal(torch.tril(R_rust, diagonal=-1), torch.zeros_like(R_rust))
     assert torch.equal(map_rust, map_run_lengths)
@@ -123,7 +132,7 @@ def test_batch_agrees_with_torch(name, dtype):
         changepoint_probabilities(R_rust, lag),
         changepoint_probabilities(R, lag),
         rtol=0,
-        atol=TOLERANCE[dtype],
+        atol=tolerance(name, dtype),
     )
 
 
@@ -161,7 +170,7 @@ def test_streaming_agrees_with_torch(name, bounded, dtype):
         expected, actual = on_torch.update(x), on_rust.update(x)
         assert actual.shape == expected.shape
         assert actual.dtype == expected.dtype
-        assert (actual - expected).abs().max().item() <= TOLERANCE[dtype]
+        assert (actual - expected).abs().max().item() <= tolerance(name, dtype)
         assert on_rust.map_run_length == on_torch.map_run_length
     assert on_rust.t == on_torch.t == len(data)
 
@@ -171,7 +180,7 @@ def test_streaming_agrees_with_torch(name, bounded, dtype):
 @pytest.mark.parametrize("bounded", [False, True], ids=["exact", "bounded"])
 def test_densities_below_the_float32_range_keep_the_posterior(bounded):
     # Data at 0 and then at 40 under a tight prior. The `f64.` columns are a
-    # float64 recursion written in NumPy (rust/tools/make_fixtures.py).
+    # float64 recursion written in NumPy (libbcpd/tools/make_fixtures.py).
     f = fixture("torch_underflow")
     data, lam, prior, bound = from_fixture("torch_underflow")
     detector = OnlineChangepointDetector(
@@ -197,7 +206,7 @@ def test_densities_below_the_float32_range_keep_the_posterior(bounded):
 def test_one_outlier_keeps_the_posterior():
     # Only some densities of the outlier are below the float32 range. The
     # reference is written from Adams & MacKay (2007) and Murphy (2007), in
-    # float64. Torch differs from it by more than 0.9 here.
+    # float64.
     data = np.random.default_rng(7).normal(size=200)
     data[150] = 25.0
     expected = reference_mv_bocpd(
@@ -261,17 +270,13 @@ UNSUPPORTED = {
         None,
         "constant_hazard, lam",
     ),
-    "multivariate": (
+    "subclass": (
         None,
-        lambda: online_likelihoods.MultivariateT(dims=1, device="cpu"),
-        "online_likelihoods.StudentT",
+        CustomStudentT,
+        "online_likelihoods.StudentT, online_likelihoods.NormalKnownVariance, "
+        "online_likelihoods.Poisson, online_likelihoods.MultivariateT, got "
+        "tests.test_rust_backend.CustomStudentT",
     ),
-    "poisson": (
-        None,
-        lambda: online_likelihoods.Poisson(device="cpu"),
-        "online_likelihoods.StudentT",
-    ),
-    "subclass": (None, CustomStudentT, "online_likelihoods.StudentT"),
     "offline-likelihood": (
         None,
         lambda: offline_likelihoods.StudentT(device="cpu"),
@@ -376,11 +381,19 @@ def test_a_partial_that_torch_cannot_call_raises_what_torch_raises(
 
 @pytest.mark.behavior
 @pytest.mark.parametrize("run", [batch, streaming])
-def test_a_missing_extension_says_how_to_build_it(run, monkeypatch):
+@pytest.mark.parametrize(
+    "likelihood",
+    [
+        online_likelihoods.StudentT,
+        online_likelihoods.NormalKnownVariance,
+        online_likelihoods.Poisson,
+    ],
+)
+def test_a_missing_extension_says_how_to_build_it(run, likelihood, monkeypatch):
     # None makes the import system raise ModuleNotFoundError for this name.
     monkeypatch.setitem(sys.modules, "bayesian_changepoint_rust", None)
-    with pytest.raises(ImportError, match=r"pip install \./rust/bcp-py"):
-        run(hazard(50), online_likelihoods.StudentT(device="cpu"))
+    with pytest.raises(ImportError, match=r"pip install \./libbcpd/python"):
+        run(hazard(50), likelihood(device="cpu"))
     # The default backend does not need it.
     online_changepoint_detection(
         torch.zeros(5),
@@ -579,7 +592,9 @@ def test_the_extension_rejects_a_matrix_it_would_transpose():
     native = _rust_backend._load_extension()
     out = np.zeros((4, 4), dtype=np.float32, order="F")
     with pytest.raises(ValueError, match="C-contiguous"):
-        native.online_changepoint_detection(np.zeros(3), out, 50, 0.1, 0.1, 1, 0)
+        native.online_changepoint_detection(
+            np.zeros((3, 1)), out, 50, ("student_t", 0.1, 0.1, 1, 0)
+        )
 
 
 @needs_rust
