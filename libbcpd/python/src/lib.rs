@@ -1,19 +1,20 @@
-//! Python bindings of [`bcpd`]: the extension module
-//! `bayesian_changepoint_rust`, which the Python package
-//! `bayesian_changepoint_detection` runs under `backend="rust"`.
+//! Python bindings of [`bcpd`]: the extension module `_native` of the Python
+//! package `bayesian_changepoint_detection`, which runs it under
+//! `backend="rust"`.
 //!
-//! The state of the online detector is `f32`, as in the Torch backend, and
-//! the offline recursions are `f64`. Series and results cross the boundary
-//! as NumPy arrays. A C-contiguous float64 series is read in place, and any
-//! other layout is copied once. A series has the shape `(n, dims)`, one
-//! observation per row, and a likelihood is a tuple of its name and its
-//! prior parameters (see [`Model`] and [`SegmentModel`]). The Python package
-//! validates the input, so the checks here only keep a direct caller from
-//! undefined results.
+//! The state of the online detector is `f32`, as in the Torch backend. The
+//! offline recursions and `viterbi_changepoints` are `f64`. Series and
+//! results cross the boundary as NumPy arrays. A C-contiguous float64 series
+//! is read in place, and any other layout is copied once. A series has the
+//! shape `(n, dims)`, one observation per row, and a likelihood is a tuple of
+//! its name and its prior parameters (see [`Model`] and [`SegmentModel`]).
+//! The Python package validates the data, and the constructors of [`bcpd`]
+//! check the values of the prior.
 //!
 //! The native loops release the GIL. The online ones take it back every
 //! [`CHUNK`] observations and the offline ones every [`ROWS`] rows, so that
-//! Python can act on a signal such as Ctrl-C.
+//! Python can act on a signal such as Ctrl-C. `viterbi_changepoints` takes it
+//! back every [`ROWS`] observations.
 
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
@@ -21,8 +22,10 @@
 use std::borrow::Cow;
 
 use bcpd::{
-    ConstantHazard, Error, LengthPrior, Likelihood, MultivariateT, NormalKnownVariance, Poisson,
-    ProductSettings, Rejection, SegmentLikelihood, SegmentMultivariateT, SegmentStudentT, StudentT,
+    ConstantHazard, Error, Hazard, LengthPrior, Likelihood, MultivariateT, NormalKnownVariance,
+    PerDimension, Poisson, ProductSettings, Real, Rejection, SegmentFullCovariance,
+    SegmentIndependentFeatures, SegmentLikelihood, SegmentMultivariateT,
+    SegmentNormalKnownVariance, SegmentPoisson, SegmentStudentT, StudentT,
 };
 use numpy::{
     PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyReadwriteArray1, PyReadwriteArray2,
@@ -32,10 +35,53 @@ use pyo3::exceptions::{PyMemoryError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
-type Detector = bcpd::OnlineDetector<f32, ConstantHazard, Model>;
+type Detector = bcpd::OnlineDetector<f32, Rate, Model<f32>>;
 
-/// The online likelihoods of the extension. An observation is a row of
-/// [`dims`](Model::dims) values, also for a univariate model.
+/// The hazard of the extension: `constant_hazard(lam)` as the float `lam`,
+/// or any other hazard as a float64 vector of its value at the run lengths
+/// `0, 1, ...`.
+#[derive(FromPyObject)]
+enum RateArgument<'py> {
+    // First, because an array of one value also converts to a float.
+    Table(PyReadonlyArray1<'py, f64>),
+    Lam(f64),
+}
+
+enum Rate {
+    Constant(ConstantHazard),
+    Table(Vec<f64>),
+}
+
+impl Rate {
+    fn parse(hazard: &RateArgument<'_>) -> PyResult<Self> {
+        match hazard {
+            RateArgument::Lam(lam) => ConstantHazard::new(*lam)
+                .map(Self::Constant)
+                .map_err(value_error),
+            RateArgument::Table(table) => Ok(Self::Table(contiguous(table).into_owned())),
+        }
+    }
+}
+
+impl Hazard for Rate {
+    fn probability(&self, run_length: usize) -> f64 {
+        match self {
+            Self::Constant(hazard) => hazard.probability(run_length),
+            Self::Table(table) => table.probability(run_length),
+        }
+    }
+
+    fn run_lengths(&self) -> Option<usize> {
+        match self {
+            Self::Constant(hazard) => hazard.run_lengths(),
+            Self::Table(table) => table.run_lengths(),
+        }
+    }
+}
+
+/// The online likelihoods of the extension, with their statistics in `T`. An
+/// observation is a row of [`dims`](Model::dims) values, also for a
+/// univariate model.
 ///
 /// Python names one as a tuple: `("student_t", alpha, beta, kappa, mu)`,
 /// `("normal_known_variance", variance, mu, prior_variance)`,
@@ -43,14 +89,14 @@ type Detector = bcpd::OnlineDetector<f32, ConstantHazard, Model>;
 /// `("multivariate_t", dof, kappa, mu, scale_inv)`, where `mu` holds `dims`
 /// floats and `scale_inv` the `dims * dims` entries of the inverse scale
 /// matrix by rows.
-enum Model {
-    StudentT(StudentT<f32>),
-    NormalKnownVariance(NormalKnownVariance<f32>),
-    Poisson(Poisson<f32>),
-    MultivariateT(MultivariateT<f32>),
+enum Model<T: Real> {
+    StudentT(StudentT<T>),
+    NormalKnownVariance(NormalKnownVariance<T>),
+    Poisson(Poisson<T>),
+    MultivariateT(MultivariateT<T>),
 }
 
-impl Model {
+impl<T: Real> Model<T> {
     fn parse(likelihood: &Bound<'_, PyTuple>) -> PyResult<Self> {
         let name: String = likelihood.get_item(0)?.extract()?;
         let parameters = likelihood.get_slice(1, likelihood.len());
@@ -91,7 +137,7 @@ impl Model {
     }
 }
 
-impl Likelihood<f32> for Model {
+impl<T: Real> Likelihood<T> for Model<T> {
     type Observation = [f64];
 
     fn check(&self, x: &[f64]) -> Result<(), Rejection> {
@@ -125,7 +171,7 @@ impl Likelihood<f32> for Model {
         }
     }
 
-    fn log_predictive(&self, x: &[f64], out: &mut [f32]) {
+    fn log_predictive(&self, x: &[f64], out: &mut [T]) {
         match self {
             Self::StudentT(model) => model.log_predictive(&x[0], out),
             Self::NormalKnownVariance(model) => model.log_predictive(&x[0], out),
@@ -147,7 +193,8 @@ impl Likelihood<f32> for Model {
 /// Observations processed between two checks for a Python signal.
 const CHUNK: usize = 256;
 
-/// Rows of an offline pass between two checks for a Python signal.
+/// Rows of an offline pass, or observations of `viterbi_changepoints`,
+/// between two checks for a Python signal.
 const ROWS: usize = 64;
 
 fn value_error(error: Error) -> PyErr {
@@ -158,11 +205,11 @@ fn value_error(error: Error) -> PyErr {
 }
 
 fn new_detector(
-    lam: f64,
+    hazard: &RateArgument<'_>,
     likelihood: &Bound<'_, PyTuple>,
     max_run_length: Option<usize>,
 ) -> PyResult<Detector> {
-    let hazard = ConstantHazard::new(lam).map_err(value_error)?;
+    let hazard = Rate::parse(hazard)?;
     let likelihood = Model::parse(likelihood)?;
     Detector::new(hazard, likelihood, max_run_length).map_err(value_error)
 }
@@ -185,6 +232,17 @@ fn check_dims(data: &PyReadonlyArray2<'_, f64>, dims: usize) -> PyResult<()> {
     Err(PyValueError::new_err(format!(
         "data must have shape (n, {dims}), got {:?}",
         data.shape()
+    )))
+}
+
+/// Rejects a likelihood tuple that has parameters after its name.
+fn no_parameters(name: &str, parameters: &Bound<'_, PyTuple>) -> PyResult<()> {
+    if parameters.is_empty() {
+        return Ok(());
+    }
+    Err(PyValueError::new_err(format!(
+        "the likelihood {name:?} takes no parameters, got {}",
+        parameters.len()
     )))
 }
 
@@ -243,17 +301,18 @@ fn transpose_lower_triangle(matrix: &mut [f32], side: usize) {
 /// `data` holds `n` float64 observations, one per row. `out` is a
 /// C-contiguous float32 array of shape `(n + 1, n + 1)`, and every entry of
 /// it is overwritten: `out[r, t]` is `P(run length = r | the first t
-/// observations)`. Returns the MAP run length after `0, 1, ..., n`
+/// observations)`. `hazard` is `lam` or a table of at least `n` values (see
+/// [`RateArgument`]). Returns the MAP run length after `0, 1, ..., n`
 /// observations, as int64.
 #[pyfunction]
 fn online_changepoint_detection<'py>(
     py: Python<'py>,
     data: PyReadonlyArray2<'py, f64>,
     mut out: PyReadwriteArray2<'py, f32>,
-    lam: f64,
+    hazard: RateArgument<'py>,
     likelihood: &Bound<'py, PyTuple>,
 ) -> PyResult<Bound<'py, PyArray1<i64>>> {
-    let mut detector = new_detector(lam, likelihood, None)?;
+    let mut detector = new_detector(&hazard, likelihood, None)?;
     check_dims(&data, detector.likelihood().dims())?;
     let data = rows(&data);
     let observations = data.len() / detector.likelihood().dims();
@@ -277,9 +336,34 @@ fn online_changepoint_detection<'py>(
     Ok(PyArray1::from_vec(py, map_run_lengths))
 }
 
+/// The most probable sequence of run lengths of a series, with the scores in
+/// float64.
+///
+/// `data` and `hazard` are those of `online_changepoint_detection`. Returns
+/// the run length on the path after `0, 1, ..., n` observations, as int64,
+/// and the log of the joint probability of the path and the series.
+#[pyfunction]
+fn viterbi_changepoints<'py>(
+    py: Python<'py>,
+    data: PyReadonlyArray2<'py, f64>,
+    hazard: RateArgument<'py>,
+    likelihood: &Bound<'py, PyTuple>,
+) -> PyResult<(Bound<'py, PyArray1<i64>>, f64)> {
+    let hazard = Rate::parse(&hazard)?;
+    let likelihood = Model::<f64>::parse(likelihood)?;
+    let dims = likelihood.dims();
+    check_dims(&data, dims)?;
+    let data = rows(&data);
+    let path = interruptible(py, |interrupt| {
+        bcpd::viterbi_changepoints_with(data.chunks_exact(dims), hazard, likelihood, interrupt)
+    })?;
+    let run_lengths = path.run_lengths().iter().map(|&r| r as i64).collect();
+    Ok((PyArray1::from_vec(py, run_lengths), path.log_probability()))
+}
+
 /// Runs `compute` without the GIL. Its argument is the `interrupt` callback
-/// of the offline functions of `bcpd`, which reports a Python signal.
-fn offline<T: Send>(
+/// of the functions of `bcpd` that take one, which reports a Python signal.
+fn interruptible<T: Send>(
     py: Python<'_>,
     compute: impl FnOnce(&mut dyn FnMut() -> bool) -> Result<T, Error> + Send,
 ) -> PyResult<T> {
@@ -300,32 +384,65 @@ fn offline<T: Send>(
     }
 }
 
-/// The offline likelihoods of the extension, each on its series.
+/// The offline likelihoods of the extension, each on its series of shape
+/// `(n, dims)`.
 ///
-/// Python names one as a tuple: `("student_t", alpha, beta, kappa, mu)` for a
-/// series of shape `(n, 1)`, or `("multivariate_t", dof, kappa, mu, psi)` for
-/// one of shape `(n, dims)`, where `mu` holds `dims` floats and `psi` the
-/// `dims * dims` entries of the scale matrix by rows.
+/// Python names one as a tuple. `("student_t", alpha, beta, kappa, mu)`,
+/// `("normal_known_variance", variance, mu, prior_variance)` and
+/// `("poisson", alpha, beta)` take any `dims` and give every dimension the
+/// same prior. `("multivariate_t", dof, kappa, mu, psi)` has `mu` with `dims`
+/// floats and `psi` with the `dims * dims` entries of the scale matrix by
+/// rows. `("independent_features",)` and `("full_covariance",)` have no
+/// parameters.
 enum SegmentModel {
-    StudentT(SegmentStudentT),
+    StudentT(PerDimension<SegmentStudentT>),
+    NormalKnownVariance(PerDimension<SegmentNormalKnownVariance>),
+    Poisson(PerDimension<SegmentPoisson>),
     MultivariateT(SegmentMultivariateT),
+    IndependentFeatures(SegmentIndependentFeatures),
+    FullCovariance(SegmentFullCovariance),
 }
 
 impl SegmentModel {
     fn parse(likelihood: &Bound<'_, PyTuple>, data: &PyReadonlyArray2<'_, f64>) -> PyResult<Self> {
         let name: String = likelihood.get_item(0)?.extract()?;
         let parameters = likelihood.get_slice(1, likelihood.len());
+        let dims = data.shape()[1];
         match name.as_str() {
             "student_t" => {
                 let (alpha, beta, kappa, mu) = parameters.extract()?;
-                check_dims(data, 1)?;
-                SegmentStudentT::new(&rows(data), alpha, beta, kappa, mu).map(Self::StudentT)
+                PerDimension::new(&rows(data), dims, |column| {
+                    SegmentStudentT::new(column, alpha, beta, kappa, mu)
+                })
+                .map(Self::StudentT)
+            }
+            "normal_known_variance" => {
+                let (variance, mu, prior_variance) = parameters.extract()?;
+                PerDimension::new(&rows(data), dims, |column| {
+                    SegmentNormalKnownVariance::new(column, variance, mu, prior_variance)
+                })
+                .map(Self::NormalKnownVariance)
+            }
+            "poisson" => {
+                let (alpha, beta) = parameters.extract()?;
+                PerDimension::new(&rows(data), dims, |column| {
+                    SegmentPoisson::new(column, alpha, beta)
+                })
+                .map(Self::Poisson)
             }
             "multivariate_t" => {
                 let (dof, kappa, mu, psi): (f64, f64, Vec<f64>, Vec<f64>) = parameters.extract()?;
                 check_dims(data, mu.len())?;
                 SegmentMultivariateT::new(&rows(data), dof, kappa, &mu, &psi)
                     .map(Self::MultivariateT)
+            }
+            "independent_features" => {
+                no_parameters(&name, &parameters)?;
+                SegmentIndependentFeatures::new(&rows(data), dims).map(Self::IndependentFeatures)
+            }
+            "full_covariance" => {
+                no_parameters(&name, &parameters)?;
+                SegmentFullCovariance::new(&rows(data), dims).map(Self::FullCovariance)
             }
             _ => {
                 return Err(PyValueError::new_err(format!(
@@ -341,14 +458,22 @@ impl SegmentLikelihood for SegmentModel {
     fn observations(&self) -> usize {
         match self {
             Self::StudentT(model) => model.observations(),
+            Self::NormalKnownVariance(model) => model.observations(),
+            Self::Poisson(model) => model.observations(),
             Self::MultivariateT(model) => model.observations(),
+            Self::IndependentFeatures(model) => model.observations(),
+            Self::FullCovariance(model) => model.observations(),
         }
     }
 
     fn log_marginals(&self, start: usize, out: &mut [f64]) {
         match self {
             Self::StudentT(model) => model.log_marginals(start, out),
+            Self::NormalKnownVariance(model) => model.log_marginals(start, out),
+            Self::Poisson(model) => model.log_marginals(start, out),
             Self::MultivariateT(model) => model.log_marginals(start, out),
+            Self::IndependentFeatures(model) => model.log_marginals(start, out),
+            Self::FullCovariance(model) => model.log_marginals(start, out),
         }
     }
 }
@@ -389,7 +514,7 @@ fn offline_changepoint_detection<'py>(
     let likelihood = SegmentModel::parse(likelihood, &data)?;
     let lengths = length_prior(&log_prior)?;
     let (q, p, pcp) = (q.as_slice_mut()?, p.as_slice_mut()?, pcp.as_slice_mut()?);
-    offline(py, |interrupt| {
+    interruptible(py, |interrupt| {
         bcpd::offline_changepoint_detection_into(
             &likelihood,
             &lengths,
@@ -414,7 +539,7 @@ fn offline_changepoint_marginals<'py>(
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let likelihood = SegmentModel::parse(likelihood, &data)?;
     let lengths = length_prior(&log_prior)?;
-    let marginals = offline(py, |interrupt| {
+    let marginals = interruptible(py, |interrupt| {
         bcpd::offline_changepoint_marginals_with(&likelihood, &lengths, interrupt)
     })?;
     Ok(PyArray1::from_vec(py, marginals))
@@ -430,21 +555,37 @@ enum Observation<'py> {
 
 /// The detector fed one observation, or one batch, at a time.
 ///
-/// With `max_run_length = k` it keeps run lengths `0..=k` only. Any use from
-/// a second thread during an update raises `RuntimeError`.
-#[pyclass(module = "bayesian_changepoint_rust")]
+/// With `max_run_length = k` it keeps run lengths `0..=k` only. `hazard` is
+/// `lam` or a table (see [`RateArgument`]). An update from `t` observations
+/// reads the table at the run lengths up to `t`, or up to `k` with a bound,
+/// and `extend_hazard` adds values to it. Any use from a second thread
+/// during an update raises `RuntimeError`.
+#[pyclass(module = "bayesian_changepoint_detection._native")]
 struct OnlineDetector(Detector);
 
 #[pymethods]
 impl OnlineDetector {
     #[new]
-    #[pyo3(signature = (lam, likelihood, max_run_length=None))]
+    #[pyo3(signature = (hazard, likelihood, max_run_length=None))]
     fn new(
-        lam: f64,
+        hazard: RateArgument<'_>,
         likelihood: &Bound<'_, PyTuple>,
         max_run_length: Option<usize>,
     ) -> PyResult<Self> {
-        new_detector(lam, likelihood, max_run_length).map(Self)
+        new_detector(&hazard, likelihood, max_run_length).map(Self)
+    }
+
+    /// Appends the hazard at the next run lengths to the table.
+    fn extend_hazard(&mut self, values: PyReadonlyArray1<'_, f64>) -> PyResult<()> {
+        match self.0.hazard_mut() {
+            Rate::Table(table) => {
+                table.extend_from_slice(&contiguous(&values));
+                Ok(())
+            }
+            Rate::Constant(_) => Err(PyValueError::new_err(
+                "the hazard of this detector is constant and takes no table",
+            )),
+        }
     }
 
     /// The number of observations processed so far.
@@ -501,8 +642,9 @@ impl OnlineDetector {
 
 /// The Rust backend of `bayesian_changepoint_detection` (experimental).
 #[pymodule]
-fn bayesian_changepoint_rust(module: &Bound<'_, PyModule>) -> PyResult<()> {
+fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(online_changepoint_detection, module)?)?;
+    module.add_function(wrap_pyfunction!(viterbi_changepoints, module)?)?;
     module.add_function(wrap_pyfunction!(offline_changepoint_detection, module)?)?;
     module.add_function(wrap_pyfunction!(offline_changepoint_marginals, module)?)?;
     module.add_class::<OnlineDetector>()?;

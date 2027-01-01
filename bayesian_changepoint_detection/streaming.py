@@ -52,32 +52,37 @@ class OnlineChangepointDetector:
         Maps a tensor of run lengths to hazard probabilities, e.g.
         ``partial(bcpd.constant_hazard, 250)``.
     likelihood_model : online_likelihoods.BaseLikelihood
-        A fresh online likelihood (``StudentT``, ``MultivariateT``). It is
-        updated in place and owned by the detector from now on; do not share
-        it with another detector or with ``online_changepoint_detection``.
+        A fresh likelihood from ``online_likelihoods``. The Torch backend
+        updates it in place, so do not share it with another detector or with
+        ``online_changepoint_detection``. The Rust backend only reads it.
     max_run_length : int or None, optional
         If given, keep run lengths ``0 .. max_run_length`` only: after each
         update, longer run lengths are dropped and the posterior is
         renormalized, and the likelihood's parameters for them are pruned.
         Memory and time per observation are then O(``max_run_length``)
-        instead of growing with the stream. The result is exact while fewer
-        than ``max_run_length`` observations have been seen; after that it is
-        the posterior conditioned on the current segment being at most
-        ``max_run_length`` long, which is a good approximation when segments
-        are shorter than that. Default None: exact, and memory grows by one
-        entry per observation.
+        instead of growing with the stream. The result is exact for the
+        first ``max_run_length`` observations; after that it is the posterior
+        given that no run length exceeded ``max_run_length``, which is a good
+        approximation when segments are shorter than that. Default None:
+        exact, and memory grows by one entry per observation.
     device : str, torch.device, or None, optional
         Device for the computation; defaults to the likelihood's device.
     backend : {"torch", "rust"}, optional
         ``"torch"`` (default), or ``"rust"`` (experimental) for the extension
-        module ``bayesian_changepoint_rust``. ``"rust"`` supports the same
-        models as ``online_changepoint_detection(..., backend="rust")``, and
-        the Notes there list how the two backends differ. The detector then
-        reads the hazard and the prior once, when it is created, so an
-        invalid ``lam`` raises there and not at the first update. It cannot
-        be pickled or deep-copied. While one thread is in ``update`` or
-        ``update_many``, any use of the detector from another thread raises
-        ``RuntimeError``.
+        module ``_native``. ``"rust"`` supports the same models as in
+        ``online_changepoint_detection``, and the Notes there list how the
+        two backends differ. The detector then reads the prior and
+        ``partial(constant_hazard, lam)`` once, when it is created, so an
+        invalid ``lam`` raises there and not at the first update. It calls
+        any other hazard function on the run lengths ``0 .. 1023`` when it
+        is created, and again on at least twice as many, always from 0,
+        when the stream reaches the end of that table. With
+        ``max_run_length`` the table ends there. A value outside ``[0, 1]``
+        raises ``ValueError`` at the update that reads it, or at creation
+        if it is within ``max_run_length`` and the first 1,024 run lengths. The detector
+        cannot be pickled or deep-copied. While one thread is in ``update``
+        or ``update_many``, any use of the detector from another thread
+        raises ``RuntimeError``.
 
     Examples
     --------
@@ -165,8 +170,8 @@ class OnlineChangepointDetector:
         ``P(run length = r | observations so far)`` for ``r = 0, 1, ...``.
 
         A copy, of length ``t + 1`` (or ``max_run_length + 1`` once the bound
-        is reached). Equal to ``R[:len, t]`` of ``online_changepoint_detection``
-        on the same data.
+        is reached). Without a bound, equal to ``R[:t + 1, t]`` of
+        ``online_changepoint_detection`` on the same data.
         """
         return self._state.posterior.clone()
 
@@ -181,8 +186,8 @@ class OnlineChangepointDetector:
 
         That is ``P(run length = lag)``: the segment containing the latest
         observation began at data index ``t - lag``. This is entry
-        ``t - lag`` of ``changepoint_probabilities(R, lag)``, available as soon
-        as observation ``t - 1`` has been processed. As with that function,
+        ``t - lag`` of ``bcpd.changepoint_probabilities(R, lag)``, available as
+        soon as observation ``t - 1`` has been processed. As with that function,
         ``lag = 0`` is uninformative under a constant hazard; use ``lag >= 1``.
 
         Raises

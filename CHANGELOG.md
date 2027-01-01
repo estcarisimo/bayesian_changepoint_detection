@@ -8,9 +8,87 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `bcpd` is a second import name of the Python package. `import bcpd` gives
+  the package `bayesian_changepoint_detection` itself, and `bcpd.<submodule>`
+  is the same module object as `bayesian_changepoint_detection.<submodule>`.
+  Neither name warns. The wheel and the sdist ship both, with type stubs for
+  `bcpd`. The Rust crate of the same name is a different thing.
+- `viterbi_changepoints` takes `backend="rust"` (experimental), with the
+  four classes of `online_likelihoods` and any hazard function, on the CPU.
+  It was the last detector function on Torch only. The two backends return
+  the same path on the benchmark series, and break a tie the same way, in
+  favor of the smallest run length. Rust keeps its scores and the statistics
+  of the likelihood in float64, in `O(T)` memory, and subtracts the largest
+  log density of each observation before it adds it to the scores. Torch
+  keeps float32 scores in two tables of `(T + 1)^2` entries, and can lose
+  the logarithm of the hazard where the log densities are large. Rust raises
+  `ValueError` for an observation that no run length can score and for a
+  hazard outside `[0, 1]`, where Torch returns a path. In `bcpd`, the
+  functions are `viterbi_changepoints` and `viterbi_changepoints_with`, and
+  the result is `MapRunLengths`. The tests compare the path with an
+  enumeration of all segmentations, with a float64 NumPy recursion and with
+  Torch. Torch results do not change.
+- `benchmarks/rust_backend.py` times the workload `viterbi`.
+- `backend="rust"` on `online_changepoint_detection` and
+  `OnlineChangepointDetector` accepts any hazard function, for example
+  `partial(negative_binomial_hazard, k, p)` (experimental). It read only
+  `partial(constant_hazard, lam)` before, and still reads that one as a
+  number. It calls any other function in Python on all the run lengths at
+  once and passes the table of its values to the extension: once for the
+  batch function, and for a streaming detector on the first 1,024 run lengths
+  and then on at least twice as many when the stream reaches the end of the
+  table, up to `max_run_length`. Torch calls the function before every
+  observation, so the backends agree for a function whose value at a run
+  length depends on nothing else. Rust raises `ValueError` for a hazard
+  outside `[0, 1]` or NaN, which Torch does not check. In `bcpd`, `[f64]`
+  and `Vec<f64>` implement `Hazard`, the trait gains `run_lengths`, and the
+  detector gains `hazard_mut` and `Error::HazardUndefined`. The tests
+  compare both detectors with a float64 NumPy recursion and with Torch.
+  Torch results do not change.
+- `benchmarks/rust_backend.py` times the workloads `online_nb`, `update_nb`
+  and `update_many_nb`, with a negative binomial hazard.
+- `backend="rust"` on `offline_changepoint_detection` and
+  `offline_changepoint_marginals` accepts every class of
+  `offline_likelihoods` (experimental). It gains
+  `IndependentFeaturesLikelihood` and `FullCovarianceLikelihood`, and data of
+  shape `[T, D]` for `StudentT`, `NormalKnownVariance` and `Poisson`, which
+  sum the log marginals of the dimensions as in Torch. `bcpd` gains
+  `SegmentIndependentFeatures` and `SegmentFullCovariance`, the zero-mean
+  models of Xuan and Murphy (2007), sections 3.1 and 3.2, with the prior of
+  the Python classes, and `PerDimension`. Their tests compare them with the
+  chain rule of `scipy` predictives, with exact rational arithmetic at offsets
+  up to 1e10, with an enumeration of all segmentations and with Torch. Rust
+  takes the scatter of a segment relative to its first observation: next to
+  a noisy regime at 1e8 its segment log likelihoods stay within 4.5e-13 nats
+  of exact arithmetic. Torch results do not change. "On the Rust backend" in `docs/usage.md` lists the
+  differences, and
+  `benchmarks/results/2026-12-31-intel-i5-5257u-rust-backend-offline-dimensions.md`
+  has the timings.
+- `benchmarks/rust_backend.py` times the workloads `offline_independent`,
+  `offline_full`, `offline_columns`, `offline_normal_columns` and
+  `offline_poisson_columns`, and their `marginals_` counterparts.
+  `workloads.make_counts` takes `dims`.
+- `backend="rust"` on `offline_changepoint_detection` and
+  `offline_changepoint_marginals` accepts
+  `offline_likelihoods.NormalKnownVariance` and `offline_likelihoods.Poisson`
+  on univariate data (experimental). The crate `bcpd` gains
+  `SegmentNormalKnownVariance`, the Normal-Normal marginal likelihood of
+  Murphy (2007), eq. 42, and `SegmentPoisson`, the Gamma-Poisson marginal
+  likelihood of Gelman et al. (2013), section 2.6. Their tests compare them
+  with the chain rule of `scipy` predictives, with exact arithmetic at
+  offsets up to 1e10, with an enumeration of all segmentations and with
+  Torch. Rust rejects counts that sum to 2^53 or more and priors that are not
+  finite, and with a large `alpha0` its Poisson marginal takes the
+  differences of large terms without their cancellation (within 9.5e-13 nats
+  of 60-digit arithmetic at `alpha0 = 1e6`). Torch results do not change. "On the Rust backend" in
+  `docs/usage.md` lists the differences, and
+  `benchmarks/results/2026-12-31-intel-i5-5257u-rust-backend-offline-scalar.md`
+  has the timings.
+- `benchmarks/rust_backend.py` times the workloads `offline_normal`,
+  `marginals_normal`, `offline_poisson` and `marginals_poisson`.
 - `backend="rust"` on `offline_changepoint_detection` and
   `offline_changepoint_marginals` accepts `offline_likelihoods.MultivariateT`
-  (experimental). `bcpd` gains `SegmentMultivariateT`, the Normal-Wishart
+  (experimental). The crate `bcpd` gains `SegmentMultivariateT`, the Normal-Wishart
   marginal likelihood of Murphy (2007), eq. 266, which Xuan and Murphy (2007)
   use for segments. A row of segments keeps the Cholesky factor of the scale
   matrix and adds one term of rank one per observation, so the model takes no
@@ -25,7 +103,7 @@ All notable changes to this project are documented here. The format follows
   `marginals_mv`, on 5 dimensions.
 - `backend="rust"` on both online detectors accepts
   `online_likelihoods.NormalKnownVariance` and `online_likelihoods.Poisson`
-  (experimental). `bcpd` gains `NormalKnownVariance`, the Normal-Normal
+  (experimental). The crate `bcpd` gains `NormalKnownVariance`, the Normal-Normal
   model of Murphy (2007), eq. 20, 24 and 36, and `Poisson`, the Gamma-Poisson
   model with the negative-binomial predictive of Gelman et al. (2013),
   section 2.6. `Poisson` computes its density in float64, and a value that is
@@ -44,7 +122,7 @@ All notable changes to this project are documented here. The format follows
   `update_many` with the suffixes `_normal` and `_poisson`, and
   `benchmarks/workloads.py` gains `make_counts`.
 - `backend="rust"` on both online detectors accepts
-  `online_likelihoods.MultivariateT` (experimental). `bcpd` gains
+  `online_likelihoods.MultivariateT` (experimental). The crate `bcpd` gains
   `MultivariateT`, the Normal-Wishart model with the multivariate Student-t
   predictive of Murphy (2007), eq. 258. Each run length keeps the Cholesky
   factor of its inverse scale matrix and updates it with plane rotations. Its
@@ -60,10 +138,8 @@ All notable changes to this project are documented here. The format follows
   `OnlineChangepointDetector` (experimental): the recursion runs in a
   compiled extension module, for `partial(constant_hazard, lam)` with the
   univariate `online_likelihoods.StudentT`, on the CPU. The default stays
-  `backend="torch"`. The extension is a separate distribution that you build
-  from `libbcpd/python`, and it is not published. The dependencies of this
-  package do not change. "Rust backend" in `docs/usage.md` says how to build
-  it and how the backends differ.
+  `backend="torch"`. "Rust backend" in `docs/usage.md` says how the backends
+  differ, and "Changed" below says how the extension is packaged.
 - `backend="rust"` on `offline_changepoint_detection` and
   `offline_changepoint_marginals` (experimental, keyword-only, default
   `"torch"`): the recursions of Fearnhead (2006) run in the extension module,
@@ -75,7 +151,7 @@ All notable changes to this project are documented here. The format follows
   differences, and
   `benchmarks/results/2026-12-29-intel-i5-5257u-rust-backend-offline.md` has the
   timings.
-- `bcpd` gains the offline recursions: `offline_changepoint_detection`,
+- The crate `bcpd` gains the offline recursions: `offline_changepoint_detection`,
   `offline_changepoint_marginals`, the trait `SegmentLikelihood` with
   `SegmentStudentT`, and `LengthPrior`. Its tests compare them with `scipy`,
   with exact rational sums, with an enumeration of all segmentations and with
@@ -105,6 +181,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- The release workflow `cd.yml` publishes the sdist and one wheel per
+  platform: Linux x86-64, Linux ARM64, macOS ARM64, and Windows x86-64. It
+  calls `ci.yml` on the tagged commit, checks that the five files have the
+  version of the tag, and uploads them. A manual run with `target=none`
+  builds and checks the files and uploads nothing, and `none` is now the
+  default target.
 - The examples in `README.md`, `docs/`, the docstrings and `examples/` import
   the library as `import bayesian_changepoint_detection as bcpd` and call
   `bcpd.online_changepoint_detection`, `bcpd.online_likelihoods.StudentT` and
@@ -112,10 +194,24 @@ All notable changes to this project are documented here. The format follows
 - The Cargo workspace of the Rust core moved from `rust/` to `libbcpd/`. The
   crate `bcp-core` is now `bcpd` in `libbcpd/core`, and `bcp-py` is
   `bcpd-python` in `libbcpd/python`. Rust code that depends on the core
-  imports `bcpd` where it imported `bcp_core`. Build the extension with
-  `pip install ./libbcpd/python`. The extension module
-  `bayesian_changepoint_rust`, its distribution `bayesian-changepoint-rust`
-  and the Python API do not change.
+  imports `bcpd` where it imported `bcp_core`. The Python API does not
+  change.
+- The build backend is Maturin, and the distribution `bayesian-changepoint`
+  contains the compiled module of `backend="rust"`, as
+  `bayesian_changepoint_detection._native`. Up to 1.3.1 a checkout built it
+  as a second distribution, `bayesian-changepoint-rust`, which is gone.
+  A wheel is `abi3` for CPython 3.9 and later, one per platform, and no longer
+  pure Python. An install from the sdist or from a checkout needs a Rust
+  toolchain, 1.85 or later. Torch stays required and stays the default
+  backend, and results do not change.
+- `numpy>=1.21` is a dependency. `backend="rust"` needs it, and the second
+  distribution used to declare it.
+- The version lives in `libbcpd/Cargo.toml` under `[workspace.package]`. The
+  crates `bcpd` and `bcpd-python` take the version of the Python
+  distribution, 1.3.1, where they had 0.1.0.
+- A source tree that was never built has no `_native`. `backend="rust"` then
+  raises an `ImportError` that says to run `pip install -e .`, and the Torch
+  backend works.
 - `online_changepoint_detection` and `OnlineChangepointDetector` run the
   recursion of Adams & MacKay (2007) on float32 log probabilities. Up to
   1.3.1 they multiplied float32 probabilities, and a predictive density
@@ -148,6 +244,62 @@ All notable changes to this project are documented here. The format follows
   `max_run_length`. The streaming detector stays as it was before the call.
   A detector that 1.3.1 pickled after such a column holds zeros and raises
   at every update: create a new one.
+
+### Fixed
+
+- The offline Normal likelihoods of the Torch backend lost digits in a
+  segment far from the mean of the series. `StudentT`,
+  `NormalKnownVariance`, `MultivariateT`, `IndependentFeaturesLikelihood`
+  and `FullCovarianceLikelihood` took the scatter of a segment as a
+  difference of prefix sums of the data minus that mean, and the difference
+  cancels there. With a noisy regime near 1e8 next to one near 0, their
+  segment log likelihoods were off by up to 0.65, 14, 51, 61 and 130 nats
+  against exact rational arithmetic. They now take the mean and the scatter
+  of the segments with one start from cumulative sums over that row,
+  relative to its first observation, and the scatter is a sum of
+  non-negative terms (Welford's update). The formulas do not change. On
+  those series the classes are now within 4.5e-13 nats, and
+  `NormalKnownVariance`, whose values are near 1e16 there, within 4.2e-16
+  of the value. The exception is a `MultivariateT` segment that holds both
+  regimes: its scale matrix has a condition number near 1e16, and its log
+  likelihood is within 1.1e-6 nats, which is 1.3e-9 of the value.
+  `MultivariateT` factors a row with QR decompositions where the Cholesky
+  factor of the summed scatter has lost digits, which takes about 3 times as
+  long for that row. On the benchmark series and the 31 series of TCPD,
+  marginal changepoint probabilities move by at most 6.5e-13 and no detected
+  changepoint moves. `pdf(data, t, s)` of these classes now costs
+  `O(s - t)`, where it cost `O(1)`. The detectors call `pdf_rows`, whose
+  cost per row does not change. `MultivariateT` raises `ValueError` for a
+  `Psi0` that is not positive definite, where it returned a number without
+  meaning, and `pdf` of the five classes raises `ValueError` for a segment
+  that ends past the data. The Rust `StudentT` and `NormalKnownVariance`
+  still take prefix sums and are off by up to 0.65 and 12 nats on those
+  series (`tests/test_offline_distant_regimes.py`).
+- The offline `Poisson` of the Torch backend lost digits with a large
+  `alpha0`: 3.0e-9 nats at `alpha0 = 1e6`. It now takes
+  `lgamma(alpha0 + S) - lgamma(alpha0)` and
+  `alpha0 log(beta0) - (alpha0 + S) log(beta0 + n)` without their
+  cancellation, as the Rust backend does, and is within 9.7e-13 nats of
+  60-digit arithmetic there. Other values move by rounding.
+- The docstring of `offline_likelihoods.IndependentFeaturesLikelihood` said
+  that the features have unknown means. The model is zero-mean, as its
+  formula always was.
+- `negative_binomial_hazard(k, p, r)` with `p = 1` and `k >= 3` depended on
+  the other run lengths of the call. With `p = 1` every segment has length
+  `k`, so the hazard is 0 at a run length below `k - 1` and 1 at `k - 1`. A
+  short call returned 1 at every run length: its table of segment lengths
+  stopped before `k`, and the hazard came out as `0 / 0`. The online
+  detectors call the function on run length 0 alone before the first
+  observation, so with such a hazard the Torch backend ended a run at its
+  first observations, where the Rust backend, which calls the function
+  once, did not.
+- `negative_binomial_hazard` with `p < 1` and a large `k` depended on the
+  call too, by less. The sum of the survival function could stop below the
+  mode of the lengths, `(k - 1) / p`: with `k = 100` and `p = 0.05` a call
+  on run length 1023 alone returned 4.1e-11, where the hazard is 1.6e-11.
+  The largest absolute error found was 1.1e-6. The table is now a chain of
+  blocks whose bounds depend on `k` and `p` alone, each summed past the
+  mode, so a run length has the same hazard, bit for bit, in every call.
 
 ## [1.3.1] — 2026-12-20
 

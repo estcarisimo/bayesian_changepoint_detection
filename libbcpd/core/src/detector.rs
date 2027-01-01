@@ -1,7 +1,7 @@
 //! The run-length recursion, one observation at a time.
 
 use crate::error::Error;
-use crate::hazard::Hazard;
+use crate::hazard::{Hazard, LogHazard};
 use crate::likelihood::Likelihood;
 use crate::real::Real;
 
@@ -32,15 +32,15 @@ const PREALLOCATED_RUN_LENGTHS: usize = 1 << 16;
 /// and `P'` is then divided by its sum. The detector does this on
 /// logarithms: products are sums, the sum over `r` is a log-sum-exp. A
 /// predictive density far below the smallest float therefore costs no
-/// precision, where the probability-space recursion of the Torch backend
-/// turns the whole posterior into zeros.
+/// precision.
 ///
 /// With `max_run_length = Some(k)` only run lengths `0..=k` are kept:
 /// after each update the longer ones are dropped and the rest is
 /// renormalized. The result is exact for the first `k` observations. After
-/// them it is the posterior conditioned on the current segment being at
-/// most `k` long. [`new`](Self::new) then allocates every buffer, `k + 1`
-/// entries each, and [`update`](Self::update) allocates nothing. Above
+/// them it is the posterior given that no run length exceeded `k`.
+/// [`new`](Self::new) then allocates every buffer, `k + 1` entries each,
+/// and [`update`](Self::update) allocates nothing, except for a
+/// `MultivariateT` above 16 dimensions. Above
 /// `k = 65_535`, `new` allocates 65,536 entries and the buffers grow with
 /// the run.
 ///
@@ -52,9 +52,7 @@ pub struct OnlineDetector<T: Real, H: Hazard, L: Likelihood<T>> {
     likelihood: L,
     max_run_length: Option<usize>,
     observations: usize,
-    /// `ln H(r)` and `ln(1 - H(r))`, indexed by run length.
-    log_hazard: Vec<T>,
-    log_survival: Vec<T>,
+    log_hazard: LogHazard<T>,
     /// The state: `ln P(r)`, and `P(r)` for callers.
     log_posterior: Vec<T>,
     posterior: Vec<T>,
@@ -73,9 +71,10 @@ impl<T: Real, H: Hazard, L: Likelihood<T>> OnlineDetector<T, H, L> {
     ///
     /// [`Error::InvalidMaxRunLength`] if `max_run_length` is `Some(0)` or
     /// `Some(usize::MAX)`, [`Error::UsedLikelihood`] if `likelihood` has
-    /// absorbed observations, and [`Error::HazardOutOfRange`] if the hazard
+    /// absorbed observations, [`Error::HazardOutOfRange`] if the hazard
     /// is not a probability at run length 0 or, with a bound, at any run
-    /// length that `new` allocates.
+    /// length that `new` allocates, and [`Error::OutOfMemory`] if the
+    /// likelihood cannot allocate its statistics.
     pub fn new(hazard: H, likelihood: L, max_run_length: Option<usize>) -> Result<Self, Error> {
         if let Some(value @ (0 | usize::MAX)) = max_run_length {
             return Err(Error::InvalidMaxRunLength { value });
@@ -88,8 +87,7 @@ impl<T: Real, H: Hazard, L: Likelihood<T>> OnlineDetector<T, H, L> {
             likelihood,
             max_run_length,
             observations: 0,
-            log_hazard: Vec::new(),
-            log_survival: Vec::new(),
+            log_hazard: LogHazard::new(),
             log_posterior: vec![T::ZERO],
             posterior: vec![T::ONE],
             map_run_length: 0,
@@ -140,7 +138,7 @@ impl<T: Real, H: Hazard, L: Likelihood<T>> OnlineDetector<T, H, L> {
         self.likelihood.check(x).map_err(|why| why.at(index))?;
         let tracked = self.log_posterior.len();
         let kept = (tracked + 1).min(self.limit());
-        self.extend_hazard(tracked)?;
+        self.log_hazard.extend(&self.hazard, tracked)?;
         self.likelihood.reserve(kept)?;
 
         self.terms.resize(tracked, T::ZERO);
@@ -167,9 +165,9 @@ impl<T: Real, H: Hazard, L: Likelihood<T>> OnlineDetector<T, H, L> {
         for r in 0..tracked {
             let joint = self.log_posterior[r] + self.terms[r];
             if r + 1 < kept {
-                self.next_log_posterior[r + 1] = joint + self.log_survival[r];
+                self.next_log_posterior[r + 1] = joint + self.log_hazard.survival[r];
             }
-            let term = joint + self.log_hazard[r];
+            let term = joint + self.log_hazard.end[r];
             self.terms[r] = term;
             if term > peak {
                 peak = term;
@@ -252,8 +250,8 @@ impl<T: Real, H: Hazard, L: Likelihood<T>> OnlineDetector<T, H, L> {
     /// The probability that a new segment started `lag` observations ago,
     /// `P(run length = lag)`.
     ///
-    /// `lag = 0` carries no information under a constant hazard: it equals
-    /// the hazard. Use `lag >= 1`.
+    /// `lag = 0` carries no information under a constant hazard. Use
+    /// `lag >= 1`.
     ///
     /// # Errors
     ///
@@ -273,6 +271,13 @@ impl<T: Real, H: Hazard, L: Likelihood<T>> OnlineDetector<T, H, L> {
         &self.likelihood
     }
 
+    /// The hazard, to extend one that is a table. The detector reads the
+    /// hazard once per run length, so a change at a run length that it has
+    /// read has no effect.
+    pub fn hazard_mut(&mut self) -> &mut H {
+        &mut self.hazard
+    }
+
     /// The largest number of run lengths the posterior may hold.
     fn limit(&self) -> usize {
         self.max_run_length.map_or(usize::MAX, |k| k + 1)
@@ -281,7 +286,11 @@ impl<T: Real, H: Hazard, L: Likelihood<T>> OnlineDetector<T, H, L> {
     /// Makes every buffer ready for a posterior over `run_lengths` run
     /// lengths, and evaluates the hazard for the first `hazard_values`.
     fn prepare(&mut self, run_lengths: usize, hazard_values: usize) -> Result<(), Error> {
-        self.extend_hazard(hazard_values)?;
+        // Reading ahead only saves work in `update`, so it stops where a
+        // table ends. The update that needs the next value reports it.
+        let defined = self.hazard.run_lengths().unwrap_or(usize::MAX);
+        self.log_hazard
+            .extend(&self.hazard, hazard_values.min(defined))?;
         self.likelihood.reserve(run_lengths)?;
         for buffer in [
             &mut self.log_posterior,
@@ -291,19 +300,6 @@ impl<T: Real, H: Hazard, L: Likelihood<T>> OnlineDetector<T, H, L> {
             &mut self.terms,
         ] {
             buffer.reserve(run_lengths.saturating_sub(buffer.len()));
-        }
-        Ok(())
-    }
-
-    /// Evaluates the hazard for run lengths up to `run_lengths - 1`.
-    fn extend_hazard(&mut self, run_lengths: usize) -> Result<(), Error> {
-        for run_length in self.log_hazard.len()..run_lengths {
-            let value = self.hazard.probability(run_length);
-            if !(0.0..=1.0).contains(&value) {
-                return Err(Error::HazardOutOfRange { run_length, value });
-            }
-            self.log_hazard.push(T::from_f64(value.ln()));
-            self.log_survival.push(T::from_f64((-value).ln_1p()));
         }
         Ok(())
     }

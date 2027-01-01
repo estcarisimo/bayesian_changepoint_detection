@@ -24,12 +24,15 @@
 //! - **Observations.** An `f64` for [`StudentT`], [`NormalKnownVariance`]
 //!   and [`Poisson`], and a `[f64]` with one entry per dimension for
 //!   [`MultivariateT`].
-//! - **Hazard.** `H(r)`, a probability per run length, from a [`Hazard`].
+//! - **Hazard.** `H(r)`, a probability per run length, from a [`Hazard`]:
+//!   [`ConstantHazard`], or a table of probabilities, `[f64]` or `Vec<f64>`.
 //!   The detector stores `ln H(r)` and `ln(1 - H(r))` per run length.
 //! - **Output.** [`OnlineDetector`] exposes the current posterior.
 //!   [`online_changepoint_detection`] returns a [`RunLengthPosterior`]: the
 //!   matrix `R[r, t]` with one column per prefix of the series, and the MAP
-//!   run length of each column.
+//!   run length of each column. [`viterbi_changepoints`] returns
+//!   [`MapRunLengths`]: the most probable sequence of run lengths, one per
+//!   prefix of the series, and its log probability.
 //!
 //! # Data shapes of the offline recursions
 //!
@@ -40,7 +43,14 @@
 //!   and a table of constants by segment length. For
 //!   [`SegmentMultivariateT`], whose series holds `dims` values per
 //!   observation, it is the centered data, the Cholesky factor of the prior
-//!   scale matrix, and the same table.
+//!   scale matrix, and the same table. For [`SegmentNormalKnownVariance`] it
+//!   is the two prefix sums and two constants by segment length. For
+//!   [`SegmentPoisson`] it is the prefix sums of the counts and of the
+//!   logarithms of their factorials. [`PerDimension`] holds one of these
+//!   three models per dimension of a series and sums their rows. For
+//!   [`SegmentIndependentFeatures`] and [`SegmentFullCovariance`] the state
+//!   is the data and a table of constants by segment length, and a row
+//!   accumulates its sums from its first observation on.
 //! - **Length prior.** `ln g(l)` per segment length, a [`LengthPrior`].
 //! - **Output.** [`offline_changepoint_detection`] returns
 //!   [`OfflineTables`]: `Q` with one entry per observation, and the matrices
@@ -56,8 +66,7 @@
 //!
 //! The state type `T` of the online detector is [`f32`] or [`f64`] (the
 //! sealed trait [`Real`]). Observations and prior parameters are `f64` in
-//! both cases, as in the Torch backend, whose state is float32. The offline
-//! recursions are `f64` throughout, in log space.
+//! both cases. The offline recursions are `f64` throughout, in log space.
 //!
 //! # Example
 //!
@@ -90,8 +99,13 @@ mod poisson;
 mod real;
 mod segment;
 mod segment_multivariate_t;
+mod segment_normal_known_variance;
+mod segment_per_dimension;
+mod segment_poisson;
+mod segment_xuan_murphy;
 mod student_t;
 mod transition;
+mod viterbi;
 
 pub use batch::{map_changepoints, online_changepoint_detection, RunLengthPosterior};
 pub use detector::OnlineDetector;
@@ -109,5 +123,10 @@ pub use poisson::Poisson;
 pub use real::Real;
 pub use segment::{SegmentLikelihood, SegmentStudentT};
 pub use segment_multivariate_t::SegmentMultivariateT;
+pub use segment_normal_known_variance::SegmentNormalKnownVariance;
+pub use segment_per_dimension::PerDimension;
+pub use segment_poisson::SegmentPoisson;
+pub use segment_xuan_murphy::{SegmentFullCovariance, SegmentIndependentFeatures};
 pub use student_t::StudentT;
 pub use transition::ProductSettings;
+pub use viterbi::{viterbi_changepoints, viterbi_changepoints_with, MapRunLengths};

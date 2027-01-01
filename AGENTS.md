@@ -44,18 +44,32 @@ pip install -e ".[dev]"
 pytest
 ```
 
+The build backend is Maturin. The install needs a Rust toolchain, 1.85 or
+later, and compiles `libbcpd/python` into the extension module
+`bayesian_changepoint_detection/_native`, with optimization. Run it again
+after a change to Rust code. The version of the distribution and of the
+crates is `[workspace.package] version` in `libbcpd/Cargo.toml`.
+
 CI lints with ruff (`ruff check` and `ruff format --check`, config in
 `pyproject.toml`); run both before pushing, or `pre-commit install` once.
 Tests must pass without a GPU.
 
-CI runs the Python suite without the Rust extension on Linux x86-64. The
-Rust jobs build the extension as one `abi3` wheel per platform (Linux
-x86-64, Linux ARM64, macOS ARM64, Windows x86-64), run `cargo test` for
-`bcpd` on each, and run the Python tests with the wheel: the whole
-suite on Linux x86-64, the tests that reach the extension on the other
-three. `rust-msrv` builds with the `rust-version` of `libbcpd/Cargo.toml`. The
-wheels are workflow artifacts, and no job publishes them. The table is in
+The `test` job of CI runs the Python suite on an editable install, on Linux
+x86-64. `wheels` builds the distribution as one `abi3` wheel per platform
+(Linux x86-64, Linux ARM64, macOS ARM64, Windows x86-64) and runs
+`cargo test` for `bcpd` on each. `test-wheel` runs the Python tests against
+the installed wheel: the whole suite on Linux x86-64, the tests that reach
+the extension on the other three. `build` builds the sdist and a wheel from
+it. `rust-msrv` builds with the `rust-version` of `libbcpd/Cargo.toml`. The
+wheels are workflow artifacts, and no job of CI publishes them. `cd.yml`
+calls `ci.yml` on a GitHub release and uploads the sdist of `build` and the
+wheels of `wheels` to PyPI, so the artifact names `sdist` and
+`wheel-<platform>` are an interface between the two workflows. The table is in
 "What CI checks" of `libbcpd/README.md`.
+
+The tests of `backend="rust"` skip themselves when the package has no
+`_native`, which happens only in a checkout that was never built. Every CI
+job that runs them first fails if the module does not load.
 
 Every test is marked `math` (checked against an independent computation
 of the same quantity: scipy, an exhaustive enumeration, a closed form from
@@ -74,10 +88,9 @@ Two things that surprise people:
   `"auto"` opts into an accelerator), and both detectors follow the
   likelihood's device. Still pass `device="cpu"` explicitly in tests unless
   the test is specifically about device handling.
-- Tests that need a GPU should carry `@pytest.mark.gpu` and skip themselves
-  when none is present. Most do; `test_device_consistency` in
-  `tests/test_integration.py` skips without the marker. Do not make a test
-  depend on an accelerator being present without a skip.
+- Tests that need a GPU carry `@pytest.mark.gpu` and skip themselves when
+  none is present. Do not make a test depend on an accelerator being present
+  without a skip.
 
 ## Layout
 
@@ -88,15 +101,16 @@ Two things that surprise people:
 | `bayesian_changepoint_detection/streaming.py` | `OnlineChangepointDetector`, the online recursion one observation at a time |
 | `bayesian_changepoint_detection/offline_likelihoods.py` | Segment likelihoods for the offline algorithm |
 | `bayesian_changepoint_detection/online_likelihoods.py` | Predictive likelihoods for the online algorithm |
-| `bayesian_changepoint_detection/_rust_backend.py` | `backend="rust"`, online and offline: maps the hazard or the prior and the likelihood to numbers, and calls the optional extension module |
+| `bayesian_changepoint_detection/_rust_backend.py` | `backend="rust"`, online and offline: maps the hazard or the prior and the likelihood to numbers, and calls the extension module `_native` |
 | `bayesian_changepoint_detection/priors.py` | Segment-length priors (offline) |
 | `bayesian_changepoint_detection/hazard_functions.py` | Hazard functions (online) |
 | `bayesian_changepoint_detection/device.py` | Device selection and tensor coercion |
 | `bayesian_changepoint_detection/generate_data.py` | Synthetic series for tests and examples |
+| `bcpd/__init__.py` | `bcpd`, the second import name of the package since 1.4.0: a finder that resolves `bcpd.<submodule>` to the module of the long name. It holds no library code |
 | `tests/` | Test suite |
 | `benchmarks/` | Timings across released versions (`performance.py`) and detection quality on TCPD (`tcpd.py`), protocols in its README; `backend="rust"` against Torch (`rust_backend.py`), protocol in its docstring; results in `benchmarks/results/` |
 | `examples/` | Runnable scripts and notebooks |
-| `libbcpd/` | Cargo workspace: `bcpd`, an experimental Rust core of the online detector and of the offline recursions, and `bcpd-python`, its Python bindings, the optional extension behind `backend="rust"`. Build, checks, fixtures and differences from Torch in `libbcpd/README.md` |
+| `libbcpd/` | Cargo workspace: `bcpd`, an experimental Rust core of the online detector, of `viterbi_changepoints` and of the offline recursions, and `bcpd-python`, its Python bindings, which the root `pyproject.toml` builds into the extension module `_native` behind `backend="rust"`. Checks, fixtures and differences from Torch in `libbcpd/README.md` |
 | `docs/`, `mkdocs.yml` | Documentation site. Each topic lives on one page here, and `README.md` stays a short front page that links to it. `docs/index.md` and `docs/citing.md` include the README's `intro`, `features`, `quickstart` and `citation` sections through `<!-- --8<-- [start:name] -->` markers, so keep those markers intact |
 
 ## Things that are easy to get wrong
@@ -110,8 +124,11 @@ incompatible. Always import them module-qualified
 **Examples import the library as `bcpd`.** Examples in docs, docstrings and
 `examples/` import the library as `import bayesian_changepoint_detection as
 bcpd` and keep likelihood classes module-qualified
-(`bcpd.offline_likelihoods.StudentT`). Runtime messages do not use the
-alias: a caller may not have defined it.
+(`bcpd.offline_likelihoods.StudentT`). Inline code in prose that shows a call
+uses the alias too, as in `partial(bcpd.constant_hazard, 250)`. Runtime
+messages do not use the alias: a caller may not have defined it. Examples do
+not write `import bcpd` before 2.0, because they must also run on 1.3.1, which
+has no such package.
 
 **The offline and online likelihood interfaces differ:**
 
@@ -156,12 +173,18 @@ exponential in `R`. A predictive density below the float32 range of
 probabilities (about `exp(-103)`) must not zero a run length
 (`tests/test_online_underflow.py`); up to 1.3.1 the recursion multiplied
 probabilities and it did. Their Rust counterpart in `libbcpd/core`, behind
-`backend="rust"`, is in log space as well. It has the online `StudentT`,
+`backend="rust"`, is in log space as well. It takes
+`partial(constant_hazard, lam)` as a number and any other hazard function as
+a table of its values, which `_rust_backend._hazard_table` evaluates over
+the run lengths that the recursion reads
+(`tests/test_rust_hazards.py`). It has the online `StudentT`,
 `NormalKnownVariance`, `Poisson` and `MultivariateT`; a new online likelihood
 there implements the trait
 `Likelihood`, and gets a variant of `Model` (`libbcpd/python/src/lib.rs`) and
-a row in `_ONLINE_LIKELIHOODS` (`_rust_backend.py`). It has the offline
-`StudentT` and `MultivariateT` too; a new offline likelihood there
+a row in `_ONLINE_LIKELIHOODS` (`_rust_backend.py`). It has every offline
+likelihood too. `PerDimension` sums `StudentT`, `NormalKnownVariance` and
+`Poisson` over the dimensions of `[T, D]` data, as the Torch classes do. A
+new offline likelihood there
 implements `SegmentLikelihood`, and gets a variant of `SegmentModel` and a
 row in `_OFFLINE_LIKELIHOODS`. The Rust
 offline recursions follow the Torch ones: log space, and the rows of `Pcp`
@@ -171,7 +194,9 @@ power of two, and the same bound sends a column back to the log-space sum.
 The offline tests that take the `backend` fixture run on both backends, so
 a change to the offline mathematics has to hold in both.
 (`viterbi_changepoints` keeps its score table `V` in log space and takes a
-max where the forward pass sums.) Check which
+max where the forward pass sums. Behind `backend="rust"` it is
+`libbcpd/core/src/viterbi.rs`, with one column of `V` in float64 and the
+tie-breaking of `torch.argmax`, the smallest run length.) Check which
 convention a function uses before editing it.
 
 **Hazard functions return probabilities.** `constant_hazard(lam, r)` returns
@@ -184,14 +209,24 @@ way rather than rely on the docstring.
 across O(n²) terms. Do not silently downcast. Before #50 the offline
 recursion ran in float32; with #50 it runs in float64 and, because MPS does
 not support float64, falls back to CPU there. Any new float64 path needs
-the same fallback. Offline prefix sums are taken on data minus its mean
-(`_CumsumLikelihood._shift`) and a model that needs the raw location adds
-the shift back as `mean + (shift - mu0)`; rank-one terms in determinants go
-through `_logdet_plus_rank_one`. `tests/test_offline_large_offsets.py`
-checks every offline likelihood against exact rational arithmetic at
-offsets up to 1e10; a new offline likelihood belongs there too. The Rust
-offline backend is float64 as well, with the same centered prefix sums
-(`libbcpd/core/src/segment.rs`). Its `MultivariateT` takes no prefix sums:
+the same fallback. The offline Normal models take the mean and the scatter
+of the segments with one start from cumulative sums over that row, relative
+to its first observation (`_CumsumLikelihood._row_moments`). The scatter is
+a sum of non-negative terms, never a difference of prefix sums, which
+cancels in a segment far from the mean of the series. A model that needs
+the raw location adds the first observation back as
+`mean + (first - mu0)`; rank-one terms in determinants go through
+`_logdet_plus_rank_one`. `tests/test_offline_large_offsets.py` checks every
+offline likelihood against exact rational arithmetic at offsets up to 1e10,
+and `tests/test_offline_distant_regimes.py` with a regime near 1e8 next to
+one near 0; a new offline likelihood belongs in both. The Rust offline
+backend is float64 as well. Its `StudentT` and `NormalKnownVariance` still
+take prefix sums of the data minus its mean (`libbcpd/core/src/segment.rs`)
+and lose digits in a regime far from that mean, which
+`tests/test_offline_distant_regimes.py` marks as expected failures. Its
+`Poisson` takes the sums of the raw
+counts, as the Python class does, and rejects counts that sum to 2^53 or
+more, so the sums are exact. Its `MultivariateT` takes no prefix sums:
 a row holds the Cholesky factor of the scale matrix and adds one term of
 rank one per observation, relative to the first observation of the row
 (`libbcpd/core/src/segment_multivariate_t.rs`). The online

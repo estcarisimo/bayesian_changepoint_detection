@@ -379,9 +379,9 @@ def offline_changepoint_detection(
         Log prior probability mass of a segment length: ``prior_function(l)``
         returns ``log P(length = l)`` for ``l = 1 .. T`` (Fearnhead's ``g``).
         Use ``const_prior``, ``geometric_prior`` or ``negative_binomial_prior``
-        with ``functools.partial``. The mass on lengths ``1 .. T - 1`` must be
-        below 1 (always true for a proper distribution; for ``const_prior``
-        this means ``p * (T - 1) < 1``).
+        with ``functools.partial``. The mass on lengths ``1 .. T - 1`` must not
+        exceed 1 (always true for a proper distribution; for ``const_prior``
+        this means ``p * (T - 1) <= 1``).
     likelihood_model : OfflineLikelihood
         Likelihood model for computing segment probabilities.
     truncate : float, optional
@@ -398,14 +398,13 @@ def offline_changepoint_detection(
         rule also saves no work. Kept only so old results can be reproduced.
     device : str, torch.device, or None, optional
         Device to place tensors on; defaults to the likelihood's device
-        (the CPU unless the likelihood was built elsewhere).
+        (the CPU unless the likelihood was built elsewhere). MPS has no
+        float64, so it falls back to the CPU with a warning.
     backend : {"torch", "rust"}, optional
         ``"torch"`` (default) runs the recursion on Torch tensors. ``"rust"``
         (experimental) runs it in the extension module
-        ``bayesian_changepoint_rust``, on the CPU, for
-        ``offline_likelihoods.StudentT`` on univariate data or
-        ``offline_likelihoods.MultivariateT``, with any ``prior_function``.
-        See Notes.
+        ``_native``, on the CPU, for every class of
+        ``offline_likelihoods``, with any ``prior_function``. See Notes.
 
     Returns
     -------
@@ -416,10 +415,8 @@ def offline_changepoint_detection(
     Pcp : torch.Tensor
         Log probability of j-th changepoint at time t. Shape: [T-1, T-1].
         Row ``j`` sums to the probability that there are more than ``j``
-        changepoints. Once a row's sum falls below ``exp(-1000)``, far under
-        the smallest positive float64, the rows after it are left ``-inf``
-        without being computed: their true values are smaller still, and 0
-        in probability space either way.
+        changepoints. The rows after the first one that sums to less than
+        ``exp(-1000)``, 0 in float64, are left ``-inf`` (see Notes).
 
     Examples
     --------
@@ -440,10 +437,9 @@ def offline_changepoint_detection(
     -----
     The backward recursion for ``Q`` and ``P`` takes O(T^2) time and memory.
     The changepoint table ``Pcp`` takes O(J T^2) time, where ``J`` is the
-    number of rows computed: every row ``j`` holds the probability that
-    there are more than ``j`` changepoints, which can only decrease with
-    ``j``, and the rows after it drops below ``exp(-1000)`` are skipped. ``J``
-    is about the largest plausible number of changepoints plus a margin (for
+    number of rows computed. The sum of a row can only decrease with ``j``,
+    so the rows after it drops below ``exp(-1000)`` are skipped. ``J`` is
+    about the largest plausible number of changepoints plus a margin (for
     three clear changes, about 190 rows whatever ``T``), and at most ``T - 1``.
     From 400 observations a row is a product with the transition matrix of
     the changepoints, taken in probability space wherever float64 can hold
@@ -453,8 +449,9 @@ def offline_changepoint_detection(
     units in the last place of ``|Q[0]|`` (log values within 2e-11 on
     standardized data with ``|Q|`` in the thousands). A row whose total is
     within rounding of ``exp(-1000)``, where the table stops, could in
-    principle be kept by one loop and skipped by the other. Shorter series, a series that requires a gradient
-    and the legacy ``truncate`` rule keep one ``logsumexp`` per row.
+    principle be kept by one loop and skipped by the other. Shorter series, a
+    series that requires a gradient and the legacy ``truncate`` rule keep one
+    ``logsumexp`` per row.
 
     Model (Fearnhead 2006, section 2): segment lengths are i.i.d. with mass
     function ``g``, except the last segment, whose length is only known to be
@@ -484,38 +481,76 @@ def offline_changepoint_detection(
     ``exp(-745)`` included. Log values differ by rounding: by at most 2.6e-11
     on a benchmark series of 2,000 points, where ``|Q[0]|`` is 2,883. On a
     series with level shifts of 300 standard deviations they differ by
-    9.2e-9, because the prefix sums of both backends lose digits there.
-    With ``MultivariateT`` the two numbers are 1.4e-11, on 1,000 points of
-    5 dimensions, and 1.9e-8. Otherwise:
+    6.8e-8, because the prefix sums of Rust lose digits there. With
+    ``MultivariateT`` the two numbers are 1.4e-11, on 1,000 points of 5
+    dimensions, and 1.3e-9. With ``NormalKnownVariance`` they are 2.0e-11,
+    on 2,000 points, and 4.5e-8. With ``Poisson`` the first is 2.9e-11, on
+    2,000 counts. With ``IndependentFeaturesLikelihood`` and
+    ``FullCovarianceLikelihood`` they are 6.8e-11, on 1,000 points of 5
+    dimensions, and 4.2e-11. Otherwise:
 
     - Every length takes the row products, where Torch takes them from 400
       observations.
     - ``prior_function`` is called once per length, as in Torch. A value that
       is NaN raises ``ValueError``.
-    - A likelihood prior with ``alpha0``, ``beta0`` or ``kappa0`` that is not
-      positive and finite, or with ``mu0`` not finite, raises ``ValueError``.
-      So does a series whose squared distances to its mean overflow float64.
-      Torch checks none of these inputs: depending on the input it raises
-      a math domain error or returns NaN, ``inf`` or ``-inf``.
+    - For ``StudentT``, a prior with ``alpha0``, ``beta0`` or ``kappa0``
+      that is not positive and finite, or with ``mu0`` not finite, raises
+      ``ValueError``. So does a series whose squared distances to its mean
+      overflow float64. Torch checks none of these inputs: depending on the
+      input it raises a math domain error or returns NaN, ``inf`` or
+      ``-inf``.
+    - For ``StudentT`` and ``NormalKnownVariance``, Rust takes the scatter
+      of a segment as a difference of prefix sums of the data minus the
+      mean of the series, as Torch did up to 1.3.1. The difference cancels
+      in a segment far from that mean. With a noisy regime at 1e8 next to
+      one at 0, the segment log likelihoods of Rust are off by up to 0.65
+      nats (``StudentT``) and 12 nats (``NormalKnownVariance``) against
+      exact arithmetic. Torch takes the scatter relative to the first
+      observation of the segment and stays within 1.1e-13 nats
+      (``StudentT``) and 4.2e-16 of the value (``NormalKnownVariance``).
     - For ``MultivariateT``, a ``dof0`` at or below ``dims - 1``, a
       ``kappa0`` that is not positive and finite, a ``mu0`` that is not
       finite and a ``Psi0`` that is not symmetric and positive definite
       raise ``ValueError``. So do a ``mu0`` that holds neither one value nor
       ``dims`` and a ``Psi0`` of another shape than ``[dims, dims]``, which
       Torch broadcasts.
-    - For ``MultivariateT``, the scatter matrix of a segment is a sum of
-      terms of rank one and not a difference of prefix sums, so it cannot
-      come out indefinite, and nothing replaces the projection that Torch
-      then applies. With a regime at 1e8 next to one at 0, the segment log
-      likelihoods of Rust stay within 3.9e-8 nats of exact arithmetic,
-      which is 4.4e-11 of their value, and those of Torch are off by 30
-      to 51 nats.
+    - For ``MultivariateT``, both backends take the scatter matrix of a
+      segment as a sum of terms of rank one. Rust adds each term to the
+      Cholesky factor of the scale matrix. Torch factors the sum, and
+      where that loses digits it joins the factors of the terms with QR
+      decompositions. With a regime at 1e8 next to one at 0, the log
+      likelihoods of the segments that hold both regimes stay within
+      8.5e-8 nats of exact arithmetic on Rust, which is 1.8e-10 of their
+      value, and within 1.1e-6 nats on Torch, which is 1.3e-9.
+    - For ``NormalKnownVariance``, a ``variance`` or a ``prior_variance``
+      that is infinite, a ``prior_variance`` whose product with the number
+      of observations is infinite, and a ``mu0`` that is not finite raise
+      ``ValueError``. Torch accepts them and returns NaN or ``-inf`` for
+      the segments they affect.
+    - For ``Poisson``, an ``alpha0`` or a ``beta0`` that is infinite raises
+      ``ValueError``, and so does an ``alpha0`` so large that
+      ``alpha0 log(1 + T / beta0)`` is infinite. Torch returns NaN for an
+      infinite prior. From an ``alpha0`` of about 2.6e305 its ``lgamma(alpha0)``
+      raises ``OverflowError``, where Rust returns finite values.
+    - For ``Poisson``, counts that sum to 2^53 or more raise ``ValueError``,
+      because float64 does not hold every integer from there. Torch accepts
+      them. The error for a value that is not a count names its position.
+    - ``StudentT``, ``NormalKnownVariance`` and ``Poisson`` sum the log
+      marginals of the dimensions of ``[T, D]`` data, as in Torch, with one
+      prior for every dimension. An ``mu0`` that is a tensor of ``D``
+      values raises ``ValueError``, where Torch broadcasts it. For
+      ``Poisson`` the limit of 2^53 holds for the counts of each dimension.
+    - For ``IndependentFeaturesLikelihood`` and
+      ``FullCovarianceLikelihood``, a series whose squares overflow float64
+      raises ``ValueError``. Torch returns ``-inf`` for every segment.
+    - Data of shape ``[T, 0]`` raise ``ValueError``. In Torch the three
+      models that sum over dimensions give them a log likelihood of 0.
     - ``likelihood_model`` is read and not updated: no statistics are cached
       on it.
-    - A finite ``truncate``, data that require a gradient, multivariate
-      data for ``StudentT``, any other likelihood and any device but the
-      CPU raise ``ValueError``. An MPS request is not moved to the CPU. A
-      missing extension raises ``ImportError``. Nothing falls back to Torch.
+    - A finite ``truncate``, data that require a gradient, a subclass of a
+      likelihood and any device but the CPU raise ``ValueError``. An MPS
+      request is not moved to the CPU. A missing extension raises
+      ``ImportError``. Nothing falls back to Torch.
 
     References
     ----------
@@ -688,11 +723,12 @@ def offline_changepoint_marginals(
         Likelihood model for computing segment probabilities.
     device : str, torch.device, or None, optional
         Device to place tensors on; defaults to the likelihood's device
-        (the CPU unless the likelihood was built elsewhere).
+        (the CPU unless the likelihood was built elsewhere). MPS has no
+        float64, so it falls back to the CPU with a warning.
     backend : {"torch", "rust"}, optional
         ``"torch"`` (default) runs the two passes on Torch tensors.
         ``"rust"`` (experimental) runs them in the extension module
-        ``bayesian_changepoint_rust``, under the conditions and with the
+        ``_native``, under the conditions and with the
         differences that ``offline_changepoint_detection`` lists. See Notes.
 
     Returns
@@ -786,7 +822,12 @@ def offline_changepoint_marginals(
     such terms change a log value by at most ``2e-22 T``, which is below its
     rounding. The log marginals of the two backends differ by at most
     2.7e-12 on benchmark series: ``StudentT`` up to 4,000 points and
-    ``MultivariateT`` on 5 dimensions up to 1,000.
+    ``MultivariateT`` on 5 dimensions up to 1,000. With
+    ``NormalKnownVariance`` and ``Poisson`` up to 4,000 points they differ
+    by at most 4.4e-11. With ``IndependentFeaturesLikelihood`` and
+    ``FullCovarianceLikelihood`` on 5 dimensions up to 1,000 points they
+    differ by at most 8.2e-12, and with the first three models on 5
+    dimensions up to 4,000 points by at most 9.5e-11.
 
     References
     ----------
@@ -891,10 +932,9 @@ def online_changepoint_detection(
     backend : {"torch", "rust"}, optional
         ``"torch"`` (default) runs the recursion on Torch tensors. ``"rust"``
         (experimental) runs it in the extension module
-        ``bayesian_changepoint_rust``, on the CPU, for
-        ``partial(bcpd.constant_hazard, lam)`` with the ``StudentT``,
+        ``_native``, on the CPU, for the ``StudentT``,
         ``NormalKnownVariance``, ``Poisson`` or ``MultivariateT`` of
-        ``online_likelihoods``. See Notes.
+        ``online_likelihoods`` and any hazard function. See Notes.
 
     Returns
     -------
@@ -960,8 +1000,8 @@ def online_changepoint_detection(
     evidence for a changepoint at position ``tau`` accumulates in the
     following columns as mass at run length ``k`` in column ``tau + k``.
     Versions 1.0.x returned the un-normalized ``R[0, t]`` under the name
-    ``changepoint_probs``; that quantity could not detect changepoints. This
-    version restores the pre-1.0 return value (the MAP run length) and adds
+    ``changepoint_probs``; that quantity could not detect changepoints. Version
+    1.1.0 restored the pre-1.0 return value (the MAP run length) and added
     ``changepoint_probabilities`` for the lagged probability.
 
     **What differs with** ``backend="rust"``. The return values have the same
@@ -988,7 +1028,18 @@ def online_changepoint_detection(
       counts. A value
       that is not a count raises ``ValueError`` that names its position.
     - ``likelihood_model`` is read and not updated.
-    - Any other hazard, likelihood or device raises ``ValueError``, and a
+    - ``partial(constant_hazard, lam)`` is read as the number ``lam``. Any
+      other ``hazard_function`` is called once, on the run lengths
+      ``0 .. T - 1``, and the recursion runs on the table of its values,
+      rounded to float32 as in Torch. Torch calls it before every
+      observation, so the backends agree only if its value at a run length
+      depends on nothing else. ``negative_binomial_hazard`` is such a
+      function, and with it the probabilities differ by 9.8e-6 on a
+      benchmark series of 1,000 points.
+    - A hazard outside ``[0, 1]`` or NaN raises ``ValueError`` that names
+      the run length, before any observation. So does a hazard function
+      that returns neither one value nor one per run length.
+    - Any other likelihood or device raises ``ValueError``, and a
       missing extension raises ``ImportError``. Neither falls back to Torch.
 
     References
@@ -1082,9 +1133,19 @@ def changepoint_probabilities(R: torch.Tensor, lag: int = 10) -> torch.Tensor:
 
     Examples
     --------
+    >>> import torch
+    >>> from functools import partial
     >>> import bayesian_changepoint_detection as bcpd
+    >>> _ = torch.manual_seed(0)
+    >>> data = torch.cat([torch.randn(80), torch.randn(80) + 5])
+    >>> R, _ = bcpd.online_changepoint_detection(
+    ...     data,
+    ...     partial(bcpd.constant_hazard, 100),
+    ...     bcpd.online_likelihoods.StudentT(),
+    ... )
     >>> probs = bcpd.changepoint_probabilities(R, lag=10)
-    >>> detected = torch.where(probs > 0.5)[0]
+    >>> torch.where(probs[1:] > 0.5)[0] + 1  # position 0 always starts a segment
+    tensor([80])
     """
     if lag < 0 or lag >= R.shape[0]:
         raise ValueError(f"lag must be in [0, {R.shape[0] - 1}], got {lag}")
@@ -1103,8 +1164,8 @@ def get_map_changepoints(
     After ``t`` observations the MAP run length ``r_t = argmax R[:, t]`` says
     the current segment began at data index ``t - r_t``. Whenever that implied
     start moves forward (the MAP run length drops), a changepoint is
-    reported at the new start. This is the classic BOCPD decision rule and is
-    what the pre-1.0 versions of this library exposed as ``maxes``.
+    reported at the new start. This is the classic BOCPD decision rule.
+    Versions before 1.0 returned the MAP run lengths as ``maxes``.
 
     Parameters
     ----------
@@ -1128,11 +1189,18 @@ def get_map_changepoints(
 
     Examples
     --------
+    >>> import torch
+    >>> from functools import partial
     >>> import bayesian_changepoint_detection as bcpd
-    >>> R, map_run_lengths = bcpd.online_changepoint_detection(
-    ...     data, hazard_func, likelihood
+    >>> _ = torch.manual_seed(0)
+    >>> data = torch.cat([torch.randn(80), torch.randn(80) + 5])
+    >>> R, _ = bcpd.online_changepoint_detection(
+    ...     data,
+    ...     partial(bcpd.constant_hazard, 100),
+    ...     bcpd.online_likelihoods.StudentT(),
     ... )
-    >>> bcpd.get_map_changepoints(R)
+    >>> bcpd.get_map_changepoints(R, min_separation=10)
+    tensor([80])
     """
     if threshold is not None:
         warnings.warn(
@@ -1191,10 +1259,16 @@ def compute_run_length_posterior(
 
     Examples
     --------
+    >>> import torch
+    >>> from functools import partial
     >>> import bayesian_changepoint_detection as bcpd
-    >>> posterior = bcpd.compute_run_length_posterior(data, hazard_func, likelihood)
-    >>> # Most likely run length at each time
-    >>> map_run_lengths = torch.argmax(posterior, dim=0)
+    >>> R = bcpd.compute_run_length_posterior(
+    ...     torch.randn(50),
+    ...     partial(bcpd.constant_hazard, 100),
+    ...     bcpd.online_likelihoods.StudentT(),
+    ... )
+    >>> R.shape
+    torch.Size([51, 51])
     """
     R, _ = online_changepoint_detection(data, hazard_function, likelihood_model, device)
     return R
@@ -1205,6 +1279,8 @@ def viterbi_changepoints(
     hazard_function: Callable[[torch.Tensor], torch.Tensor],
     likelihood_model: OnlineLikelihood,
     device: Optional[Union[str, torch.device]] = None,
+    *,
+    backend: str = "torch",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Most probable run-length path (Viterbi / max-product) under the BOCPD model.
@@ -1226,6 +1302,12 @@ def viterbi_changepoints(
         Fresh online likelihood model (it is consumed by this call).
     device : str, torch.device, or None, optional
         Device to place tensors on; defaults to the likelihood's device.
+    backend : {"torch", "rust"}, optional
+        ``"torch"`` (default) runs the recursion on Torch tensors. ``"rust"``
+        (experimental) runs it in the extension module ``_native``, on the
+        CPU, for the ``StudentT``, ``NormalKnownVariance``, ``Poisson`` or
+        ``MultivariateT`` of ``online_likelihoods`` and any hazard function.
+        See Notes.
 
     Returns
     -------
@@ -1266,13 +1348,47 @@ def viterbi_changepoints(
     O(T^2) total, like the forward pass). Versions 1.0.x summed over ``r``
     in the second line, which is neither the forward pass nor Viterbi, and
     looped over ``r`` in Python.
+
+    **What differs with** ``backend="rust"``. The return values have the same
+    types, dtypes and shapes. On both backends a tie goes to the smallest
+    run length. On the benchmark series of 1,000 and 5,000 points the two
+    return the same path with every likelihood. Otherwise:
+
+    - The scores and the statistics of the likelihood are float64. Torch
+      keeps both in float32, so its path can differ from the best one where
+      two paths are closer than the rounding of its scores.
+    - Rust subtracts the largest log density of each observation from all
+      of them, which changes no maximum. Torch adds the densities as they
+      are. If they are large, its float32 scores lose the logarithm of the
+      hazard: the growth of a run ties with its end, and the path ends with
+      a changepoint at index ``T``. ``NormalKnownVariance`` with unit
+      variances does that for data 1e5 away from the prior mean.
+    - An observation that no run length can score raises ``ValueError``:
+      every log density is ``-inf``, or one is NaN. Torch returns a path
+      with a changepoint at every index from that observation on. With
+      ``StudentT`` and ``beta=0.1`` that is a distance to the mean of about
+      1e19 on Torch, where the float64 statistics of Rust still score it.
+    - Rust keeps one predecessor per observation, in ``O(T)`` memory. Torch
+      fills two tables of ``(T + 1)^2`` entries, 12 bytes per entry.
+    - The prior, the hazard function, the likelihood and the device are
+      read and checked as ``online_changepoint_detection`` does with
+      ``backend="rust"``, whose Notes list the cases. In short: an invalid
+      prior, a hazard outside ``[0, 1]`` or NaN, another likelihood or
+      device raise ``ValueError`` before any observation, a missing
+      extension raises ``ImportError``, and ``likelihood_model`` is not
+      updated. For a hazard outside ``[0, 1]`` Torch returns a path.
     """
     # Same device policy as online_changepoint_detection: the model's device
     # is authoritative when none is given, and the model (prior tensors
     # included), the data and the tables all move to that one device.
+    check_backend(backend)
     if device is None and hasattr(likelihood_model, "device"):
         device = likelihood_model.device
     device = get_device(device)
+    if backend == "rust":
+        model = parse_model(hazard_function, likelihood_model, device)
+        data = _validate_data(ensure_tensor(data, device=device), likelihood_model)
+        return _rust_backend.viterbi_changepoints(data, model)
     # Validate before touching the caller's model, so a rejected input
     # leaves it where it was.
     data = ensure_tensor(data, device=device)

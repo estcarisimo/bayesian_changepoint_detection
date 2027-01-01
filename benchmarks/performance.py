@@ -13,7 +13,7 @@ Run from the repository root::
 
     python benchmarks/performance.py                       # full suite, all versions
     python benchmarks/performance.py --versions current    # this checkout only
-    python benchmarks/performance.py --suite quick         # seconds; CI smoke run
+    python benchmarks/performance.py --suite quick         # CI runs it, about 30 s with --repeats 1
     python benchmarks/performance.py --report benchmarks/results/<file>.json
     python benchmarks/performance.py --rerun benchmarks/results/<file>.json
 
@@ -233,7 +233,7 @@ def run(args):
                         "threads": args.threads,
                     }
                     if previous is not None and "times" in previous:
-                        # Both detectors are O(n^2); skip sizes predicted to
+                        # The cost is at most O(n^2); skip sizes predicted to
                         # take longer than the budget for a single run.
                         predicted = (
                             min(previous["times"]) * (n_obs / previous["n"]) ** 2

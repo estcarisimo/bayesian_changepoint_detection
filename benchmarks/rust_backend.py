@@ -20,31 +20,53 @@ Needs the extension module, built with optimization (``libbcpd/README.md``), and
 the three commands that compute take the same option.
 
 Online workloads (series from ``workloads.make_data``, float64 input, float32
-state, ``StudentT(0.1, 0.1, 1, 0)``, 1 thread):
+state, ``bcpd.online_likelihoods.StudentT(0.1, 0.1, 1, 0)``, 1 thread):
 
-- ``online``: ``online_changepoint_detection``, ``constant_hazard(n / 4)``.
+- ``online``: ``online_changepoint_detection``,
+  ``partial(bcpd.constant_hazard, n / 4)``.
   The third side is version 0.4, the NumPy implementation, in float64.
   Its process imports Torch too, as this file does, so its peak RSS is not the
   memory that version 0.4 needs.
-- ``update``: ``OnlineChangepointDetector(max_run_length=1000)`` with
-  ``constant_hazard(250)``, one ``update`` and one read of ``map_run_length``
-  per observation. One latency covers both and the loop.
+- ``update``: ``bcpd.OnlineChangepointDetector`` with ``max_run_length=1000`` and
+  ``partial(bcpd.constant_hazard, 250)``, one ``update`` and one read of
+  ``map_run_length`` per observation. One latency covers both and the loop.
 - ``update_many``: the same detector, one call for the whole series.
 - ``online_mv``, ``update_mv`` and ``update_many_mv``: the same three with
-  ``make_data(n, dims=5)`` and the default ``MultivariateT(dims=5)``.
+  ``make_data(n, dims=5)`` and ``bcpd.online_likelihoods.MultivariateT(dims=5)``.
 - ``online_normal``, ``update_normal`` and ``update_many_normal``: the same
-  three with the default ``NormalKnownVariance()``.
+  three with ``bcpd.online_likelihoods.NormalKnownVariance()``.
 - ``online_poisson``, ``update_poisson`` and ``update_many_poisson``: the
-  same three with ``workloads.make_counts`` and the default ``Poisson()``.
+  same three with ``workloads.make_counts`` and
+  ``bcpd.online_likelihoods.Poisson()``.
+- ``online_nb``, ``update_nb`` and ``update_many_nb``: the first three with
+  ``partial(bcpd.negative_binomial_hazard, 3, 3 / mean)`` for the same mean
+  segment length, which the Rust backend takes as a table of its values.
+- ``viterbi``: ``viterbi_changepoints`` with the series, the likelihood and
+  the hazard of ``online``. The scores of Torch are float32, and those of
+  Rust are float64.
 
 Offline workloads (the same series, float64 throughout, the default
-``offline_likelihoods.StudentT`` and ``const_prior(p=1 / (n + 1))``, 1 thread):
+``bcpd.offline_likelihoods.StudentT`` and
+``partial(bcpd.const_prior, p=1 / (n + 1))``, 1 thread):
 
 - ``offline``: ``offline_changepoint_detection``, the tables ``Q``, ``P`` and
   ``Pcp``.
 - ``marginals``: ``offline_changepoint_marginals``.
 - ``offline_mv`` and ``marginals_mv``: the same two with
-  ``make_data(n, dims=5)`` and the default ``offline_likelihoods.MultivariateT``.
+  ``make_data(n, dims=5)`` and ``bcpd.offline_likelihoods.MultivariateT(dims=5)``.
+- ``offline_normal`` and ``marginals_normal``: the same two with the default
+  ``bcpd.offline_likelihoods.NormalKnownVariance``.
+- ``offline_poisson`` and ``marginals_poisson``: the same two with
+  ``workloads.make_counts`` and ``bcpd.offline_likelihoods.Poisson()``.
+- ``offline_independent`` and ``marginals_independent``: the same two with
+  ``make_data(n, dims=5)`` and
+  ``bcpd.offline_likelihoods.IndependentFeaturesLikelihood``.
+- ``offline_full`` and ``marginals_full``: the same two with
+  ``make_data(n, dims=5)`` and ``bcpd.offline_likelihoods.FullCovarianceLikelihood``.
+- ``offline_columns``, ``offline_normal_columns`` and
+  ``offline_poisson_columns``, and the three ``marginals_`` ones: ``StudentT``,
+  ``NormalKnownVariance`` and ``Poisson`` on 5 dimensions, with
+  ``make_data(n, dims=5)`` or ``make_counts(n, dims=5)``.
 """
 
 import argparse
@@ -60,11 +82,10 @@ import time
 from functools import partial
 from statistics import median
 
-import bayesian_changepoint_rust as native
 import numpy as np
 import torch
 
-import bayesian_changepoint_detection as bcd
+import bayesian_changepoint_detection as bcpd
 from bayesian_changepoint_detection import (
     bayesian_models,
     hazard_functions,
@@ -72,6 +93,9 @@ from bayesian_changepoint_detection import (
     online_likelihoods,
     priors,
 )
+
+# The worker of version 0.4 runs this file too, and that version has no extension.
+native = getattr(bcpd, "_native", None)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -104,6 +128,12 @@ CASES = [
     ("online_poisson", 5000, ("torch", "rust")),
     ("update_poisson", 10_000, ("torch", "rust")),
     ("update_many_poisson", 10_000, ("torch", "rust")),
+    ("online_nb", 1000, ("torch", "rust")),
+    ("online_nb", 5000, ("torch", "rust")),
+    ("update_nb", 10_000, ("torch", "rust")),
+    ("update_many_nb", 10_000, ("torch", "rust")),
+    ("viterbi", 1000, ("torch", "rust")),
+    ("viterbi", 5000, ("torch", "rust")),
     ("offline", 500, ("torch", "rust")),
     ("offline", 1000, ("torch", "rust")),
     ("offline", 2000, ("torch", "rust")),
@@ -114,12 +144,52 @@ CASES = [
     ("offline_mv", 1000, ("torch", "rust")),
     ("marginals_mv", 500, ("torch", "rust")),
     ("marginals_mv", 1000, ("torch", "rust")),
+    ("offline_normal", 500, ("torch", "rust")),
+    ("offline_normal", 1000, ("torch", "rust")),
+    ("offline_normal", 2000, ("torch", "rust")),
+    ("marginals_normal", 1000, ("torch", "rust")),
+    ("marginals_normal", 2000, ("torch", "rust")),
+    ("marginals_normal", 4000, ("torch", "rust")),
+    ("offline_poisson", 500, ("torch", "rust")),
+    ("offline_poisson", 1000, ("torch", "rust")),
+    ("offline_poisson", 2000, ("torch", "rust")),
+    ("marginals_poisson", 1000, ("torch", "rust")),
+    ("marginals_poisson", 2000, ("torch", "rust")),
+    ("marginals_poisson", 4000, ("torch", "rust")),
+    ("offline_independent", 500, ("torch", "rust")),
+    ("offline_independent", 1000, ("torch", "rust")),
+    ("marginals_independent", 500, ("torch", "rust")),
+    ("marginals_independent", 1000, ("torch", "rust")),
+    ("offline_full", 500, ("torch", "rust")),
+    ("offline_full", 1000, ("torch", "rust")),
+    ("marginals_full", 500, ("torch", "rust")),
+    ("marginals_full", 1000, ("torch", "rust")),
+    ("offline_columns", 500, ("torch", "rust")),
+    ("offline_columns", 1000, ("torch", "rust")),
+    ("offline_columns", 2000, ("torch", "rust")),
+    ("marginals_columns", 1000, ("torch", "rust")),
+    ("marginals_columns", 2000, ("torch", "rust")),
+    ("marginals_columns", 4000, ("torch", "rust")),
+    ("offline_normal_columns", 500, ("torch", "rust")),
+    ("offline_normal_columns", 1000, ("torch", "rust")),
+    ("offline_normal_columns", 2000, ("torch", "rust")),
+    ("marginals_normal_columns", 1000, ("torch", "rust")),
+    ("marginals_normal_columns", 2000, ("torch", "rust")),
+    ("marginals_normal_columns", 4000, ("torch", "rust")),
+    ("offline_poisson_columns", 500, ("torch", "rust")),
+    ("offline_poisson_columns", 1000, ("torch", "rust")),
+    ("offline_poisson_columns", 2000, ("torch", "rust")),
+    ("marginals_poisson_columns", 1000, ("torch", "rust")),
+    ("marginals_poisson_columns", 2000, ("torch", "rust")),
+    ("marginals_poisson_columns", 4000, ("torch", "rust")),
 ]
 WORKLOADS = tuple(dict.fromkeys(workload for workload, _, _ in CASES))
 SEGMENT = 250
 MAX_RUN_LENGTH = 1000
 OFFLINE = ("offline", "marginals")
-DIMS = 5  # of the workloads whose name ends in `_mv`
+# Of the workloads whose name ends in `_mv`, `_independent`, `_full` or
+# `_columns`.
+DIMS = 5
 ONE_THREAD = dict.fromkeys(
     ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"), "1"
 )
@@ -162,13 +232,51 @@ def _poisson():
     return online_likelihoods.Poisson(device="cpu")
 
 
-# Suffix of a workload -> its likelihood and its series, a function of
-# ``n_obs``, ``seed`` and ``segment_length``. No suffix is ``StudentT``.
+# Suffix of a workload -> its online likelihood and its series, a function
+# of ``n_obs``, ``seed`` and ``segment_length``. No suffix is ``StudentT``.
+# The offline workloads of the last five have no online counterpart.
+# ``_split`` takes the first suffix that fits, so ``_columns`` is last.
 MODELS = {
     "": (_student_t, make_data),
     "_mv": (_multivariate_t, partial(make_data, dims=DIMS)),
     "_normal": (_normal_known_variance, make_data),
     "_poisson": (_poisson, make_counts),
+    "_nb": (_student_t, make_data),
+    "_independent": (None, partial(make_data, dims=DIMS)),
+    "_full": (None, partial(make_data, dims=DIMS)),
+    "_normal_columns": (None, partial(make_data, dims=DIMS)),
+    "_poisson_columns": (None, partial(make_counts, dims=DIMS)),
+    "_columns": (None, partial(make_data, dims=DIMS)),
+}
+
+
+def _constant(mean):
+    return partial(hazard_functions.constant_hazard, mean)
+
+
+def _negative_binomial(mean):
+    return partial(hazard_functions.negative_binomial_hazard, 3, 3 / mean)
+
+
+# Suffix of a workload -> its hazard, a function of the mean segment length.
+# Every other workload has the constant hazard.
+HAZARDS = {"_nb": _negative_binomial}
+
+
+# Suffix of an offline workload -> its likelihood class. Version 0.4 lacks most.
+OFFLINE_MODELS = {
+    suffix: getattr(offline_likelihoods, name, None)
+    for suffix, name in {
+        "": "StudentT",
+        "_mv": "MultivariateT",
+        "_normal": "NormalKnownVariance",
+        "_poisson": "Poisson",
+        "_independent": "IndependentFeaturesLikelihood",
+        "_full": "FullCovarianceLikelihood",
+        "_normal_columns": "NormalKnownVariance",
+        "_poisson_columns": "Poisson",
+        "_columns": "StudentT",
+    }.items()
 }
 
 
@@ -180,19 +288,30 @@ def _split(workload):
     return workload, ""
 
 
-def _detector(backend, max_run_length=MAX_RUN_LENGTH, likelihood=_student_t):
-    return bcd.OnlineChangepointDetector(
-        partial(hazard_functions.constant_hazard, SEGMENT),
+def _detector(
+    backend, max_run_length=MAX_RUN_LENGTH, likelihood=_student_t, hazard=_constant
+):
+    return bcpd.OnlineChangepointDetector(
+        hazard(SEGMENT),
         likelihood(),
         max_run_length=max_run_length,
         backend=backend,
     )
 
 
-def _online(backend, data, likelihood=_student_t):
+def _online(backend, data, likelihood=_student_t, hazard=_constant):
     return bayesian_models.online_changepoint_detection(
         data,
-        partial(hazard_functions.constant_hazard, len(data) / 4),
+        hazard(len(data) / 4),
+        likelihood(),
+        backend=backend,
+    )
+
+
+def _viterbi(backend, data, likelihood=_student_t, hazard=_constant):
+    return bayesian_models.viterbi_changepoints(
+        data,
+        hazard(len(data) / 4),
         likelihood(),
         backend=backend,
     )
@@ -231,16 +350,17 @@ def _runner(side, workload, clock):
         return _online_v04
     workload, suffix = _split(workload)
     likelihood, _ = MODELS[suffix]
+    model = {"likelihood": likelihood, "hazard": HAZARDS.get(suffix, _constant)}
     if workload == "online":
-        return partial(_online, side, likelihood=likelihood)
+        return partial(_online, side, **model)
+    if workload == "viterbi":
+        return partial(_viterbi, side, **model)
     if workload in OFFLINE:
         run = _offline if workload == "offline" else _marginals
-        if suffix == "_mv":
-            return partial(run, side, likelihood=offline_likelihoods.MultivariateT)
-        return partial(run, side)
+        return partial(run, side, likelihood=OFFLINE_MODELS[suffix])
 
     def update(data):
-        detector = _detector(side, likelihood=likelihood)
+        detector = _detector(side, **model)
         map_run_lengths = np.empty(len(data), dtype=np.int64)
         clock.append(time.perf_counter_ns())
         for t, x in enumerate(data):
@@ -251,13 +371,15 @@ def _runner(side, workload, clock):
 
     if workload == "update":
         return update
-    return lambda data: _detector(side, likelihood=likelihood).update_many(data)
+    return lambda data: _detector(side, **model).update_many(data)
 
 
 def _detections(workload, output):
     workload, _ = _split(workload)
     if workload == "online":
         return online_starts(np.asarray(output[0]))
+    if workload == "viterbi":
+        return output[1].tolist()
     if workload == "offline":
         return offline_starts(output[2].exp().sum(0).numpy())
     if workload == "marginals":
@@ -298,7 +420,7 @@ def worker(case):
         }
     detected = _detections(workload, output)  # after the memory was read
     result.update(detected=detected, f1=score(detected, truth)["f1"])
-    result["module_file"] = bcd.__file__
+    result["module_file"] = bcpd.__file__
     return result
 
 
@@ -332,11 +454,11 @@ def _quiet(result, cores):
 _IMPORT = """
 import json, sys, time
 if {blocked}:
-    sys.modules["bayesian_changepoint_rust"] = None
+    sys.modules["bayesian_changepoint_detection._native"] = None
 start = time.perf_counter()
 import bayesian_changepoint_detection
 package = time.perf_counter() - start
-loaded = sys.modules.get("bayesian_changepoint_rust") is not None
+loaded = sys.modules.get("bayesian_changepoint_detection._native") is not None
 extension = None
 if not {blocked}:
     start = time.perf_counter()
@@ -351,7 +473,7 @@ print(json.dumps([package, extension, loaded]))
 def import_times(rounds):
     """Import time of the package without and with the extension, alternating.
     ``without`` blocks the extension's name in ``sys.modules``, which Python
-    treats as not installed. ``extension`` is the first use: import of the
+    treats as not installed. ``extension`` is the first use: lookup of the
     module, a detector and one update."""
     times = {"without": [], "with": [], "extension": []}
     for i in range(rounds):
@@ -364,7 +486,7 @@ def import_times(rounds):
                 env={**os.environ, **ONE_THREAD, "PYTHONPATH": os.path.dirname(HERE)},
             ).stdout
             package, extension, loaded = json.loads(output)
-            assert not loaded, "importing the package imported the extension"
+            assert loaded != blocked, "the extension was not blocked"
             times["without" if blocked else "with"].append(package)
             if not blocked:
                 times["extension"].append(extension)
@@ -383,6 +505,8 @@ def _wait_until_quiet(cores, seconds=5):
 
 
 def _environment():
+    if native is None:
+        sys.exit("the extension is not installed (libbcpd/README.md)")
     if native.BUILD_PROFILE != "release":
         sys.exit("the extension was built without optimization (libbcpd/README.md)")
     return {
@@ -537,11 +661,12 @@ def _log_difference(expected, actual):
     return (actual[finite] - expected[finite]).abs().max().item()
 
 
-def offline_agreement(suffix, dims, likelihood, lengths):
+def offline_agreement(suffix, lengths):
     """The largest difference of a log value between the backends on the
     benchmark series, over every entry of each table."""
+    likelihood, series = OFFLINE_MODELS[suffix], MODELS[suffix][1]
     for n_obs in lengths:
-        data = torch.as_tensor(make_data(n_obs, dims=dims)[0])
+        data = torch.as_tensor(series(n_obs)[0])
         expected, actual = (
             _marginals(side, data, likelihood) for side in ("torch", "rust")
         )
@@ -564,33 +689,53 @@ def offline_agreement(suffix, dims, likelihood, lengths):
         print(f"offline{suffix} {n_obs}: {line}, same detections {same}")
 
 
+def viterbi_agreement():
+    """Whether the backends return the same path on the benchmark series,
+    with every online likelihood and with both hazards."""
+    for suffix, (likelihood, series) in MODELS.items():
+        if likelihood is None:
+            continue
+        model = {"likelihood": likelihood, "hazard": HAZARDS.get(suffix, _constant)}
+        for n_obs in (1000, 5000):
+            data = torch.as_tensor(series(n_obs)[0])
+            path, changepoints = _viterbi("torch", data, **model)
+            same = path.equal(_viterbi("rust", data, **model)[0])
+            print(
+                f"viterbi{suffix} {n_obs}: same path {same}, "
+                f"changepoints {changepoints.tolist()}"
+            )
+
+
 def agreement(args):
     """The largest difference of a probability between the backends on the
     benchmark series, over every entry of ``R`` and every update."""
     torch.set_num_threads(1)
     chosen = {_split(workload) for workload in args.workloads}
-    if {("offline", ""), ("marginals", "")} & chosen:
-        offline_agreement("", 1, offline_likelihoods.StudentT, (500, 1000, 2000, 4000))
-    if {("offline", "_mv"), ("marginals", "_mv")} & chosen:
-        offline_agreement("_mv", DIMS, offline_likelihoods.MultivariateT, (500, 1000))
+    if ("viterbi", "") in chosen:
+        viterbi_agreement()
+        chosen.remove(("viterbi", ""))
+    for suffix in OFFLINE_MODELS:
+        if {("offline", suffix), ("marginals", suffix)} & chosen:
+            short = suffix in ("_mv", "_independent", "_full")
+            lengths = (500, 1000) if short else (500, 1000, 2000, 4000)
+            offline_agreement(suffix, lengths)
     online = {suffix for workload, suffix in chosen if workload not in OFFLINE}
     for suffix, (likelihood, series) in MODELS.items():
         if suffix not in online:
             continue
         stream = 10_000 if suffix else 50_000
+        model = {"likelihood": likelihood, "hazard": HAZARDS.get(suffix, _constant)}
         for n_obs in (1000, 5000):
             data = torch.as_tensor(series(n_obs)[0])
-            R, m = _online("torch", data, likelihood)
-            R_rust, m_rust = _online("rust", data, likelihood)
+            R, m = _online("torch", data, **model)
+            R_rust, m_rust = _online("rust", data, **model)
             worst = R.sub_(R_rust).abs_().max().item()
             print(
                 f"online{suffix} {n_obs}: {worst:.2e}, "
                 f"same MAP run lengths {m.equal(m_rust)}"
             )
         data = series(stream, segment_length=SEGMENT)[0]
-        on_torch, on_rust = (
-            _detector(side, likelihood=likelihood) for side in ("torch", "rust")
-        )
+        on_torch, on_rust = (_detector(side, **model) for side in ("torch", "rust"))
         worst, same = 0.0, True
         for x in torch.as_tensor(data):
             difference = on_torch.update(x).sub_(on_rust.update(x))
@@ -652,7 +797,7 @@ def offline_multivariate_breakdown(show):
 
     def kernel(dims):
         x = make_data(n_obs, dims=dims)[0].reshape(n_obs, dims)
-        likelihood = bcd._rust_backend.parse_offline_model(
+        likelihood = bcpd._rust_backend.parse_offline_model(
             offline_likelihoods.MultivariateT(device="cpu"), torch.device("cpu")
         )(torch.as_tensor(x))
         return lambda: native.offline_changepoint_marginals(x, log_prior, likelihood)
@@ -690,6 +835,57 @@ def offline_multivariate_breakdown(show):
     )
 
 
+def offline_scalar_breakdown(show):
+    """The marginals with the three univariate models in the kernel, and the
+    layers of the two functions above it. A series of ``n`` points has
+    ``n (n + 1) / 2`` segments, and the marginals take the likelihood of each
+    twice."""
+    n_obs = 1000
+    segments = n_obs * (n_obs + 1)
+    prior_function = partial(priors.const_prior, p=1.0 / (n_obs + 1))
+    log_prior = np.array([prior_function(k) for k in range(1, n_obs)])
+    cases = {
+        "StudentT": ("", ("student_t", 1.0, 1.0, 1.0, 0.0)),
+        "NormalKnownVariance": ("_normal", ("normal_known_variance", 1.0, 0.0, 1.0)),
+        "Poisson": ("_poisson", ("poisson", 1.0, 1.0)),
+    }
+    kernels = {}
+    for name, (suffix, likelihood) in cases.items():
+        x = MODELS[suffix][1](n_obs)[0][:, None]
+        kernels[name] = lambda x=x, likelihood=likelihood: (
+            native.offline_changepoint_marginals(x, log_prior, likelihood)
+        )
+    # All zeros: no segment calls lgamma.
+    kernels["Poisson, counts all 0"] = lambda: native.offline_changepoint_marginals(
+        np.zeros((n_obs, 1)), log_prior, cases["Poisson"][1]
+    )
+    print(f"marginals {n_obs}, kernel per evaluation of a segment")
+    show("ns", 1e9 / segments, kernels)
+    for name, (suffix, _) in list(cases.items())[1:]:
+        data = torch.as_tensor(MODELS[suffix][1](n_obs)[0])
+        likelihood = OFFLINE_MODELS[suffix]
+        print(f"offline{suffix} and marginals{suffix} {n_obs}")
+        show(
+            "ms",
+            1e3,
+            {
+                "marginals: kernel": kernels[name],
+                "marginals: the public function, Rust": lambda d=data, f=likelihood: (
+                    _marginals("rust", d, f)
+                ),
+                "marginals: the public function, Torch": lambda d=data, f=likelihood: (
+                    _marginals("torch", d, f)
+                ),
+                "table: the public function, Rust": lambda d=data, f=likelihood: (
+                    _offline("rust", d, f)
+                ),
+                "table: the public function, Torch": lambda d=data, f=likelihood: (
+                    _offline("torch", d, f)
+                ),
+            },
+        )
+
+
 def multivariate_breakdown(show):
     """The kernel of the multivariate model by dimension, and the layers
     above it. A series of ``n`` points has ``n (n + 1) / 2`` pairs of an
@@ -700,12 +896,12 @@ def multivariate_breakdown(show):
     series[1] = series[1][:, None]
 
     def kernel(dims):
-        model = bcd._rust_backend.parse_model(
+        model = bcpd._rust_backend.parse_model(
             partial(hazard_functions.constant_hazard, n_obs / 4),
             _multivariate_t(dims),
             torch.device("cpu"),
         )
-        return native.OnlineDetector(model.lam, model.likelihood).update_many(
+        return native.OnlineDetector(model.hazard, model.likelihood).update_many(
             series[dims]
         )
 
@@ -750,10 +946,12 @@ def scalar_breakdown(show):
         ("Poisson", "_poisson"),
     ):
         likelihood, series = MODELS[suffix]
-        model = bcd._rust_backend.parse_model(hazard, likelihood(), torch.device("cpu"))
+        model = bcpd._rust_backend.parse_model(
+            hazard, likelihood(), torch.device("cpu")
+        )
         x = series(n_obs)[0][:, None]
         kernels[name] = lambda model=model, x=x: native.OnlineDetector(
-            model.lam, model.likelihood
+            model.hazard, model.likelihood
         ).update_many(x)
     # All zeros: the two lgamma terms of the Poisson density are equal.
     kernels["Poisson, counts all 0"] = lambda: native.OnlineDetector(
@@ -774,6 +972,30 @@ def scalar_breakdown(show):
                 ),
                 "the public function, Torch": lambda data=data, f=likelihood: _online(
                     "torch", data, f
+                ),
+            },
+        )
+
+
+def viterbi_breakdown(show):
+    """The kernel of ``viterbi_changepoints`` and the public function above
+    it, next to the kernel of the online detector, which scores the same
+    pairs of an observation and a run length in float32."""
+    prior = ("student_t", 0.1, 0.1, 1.0, 0.0)
+    for n_obs in (1000, 5000):
+        x = make_data(n_obs)[0][:, None]
+        data = torch.as_tensor(x[:, 0])
+        print(f"viterbi {n_obs}")
+        show(
+            "ms",
+            1e3,
+            {
+                "kernel": lambda x=x, n=n_obs: native.viterbi_changepoints(
+                    x, n / 4, prior
+                ),
+                "the public function": lambda data=data: _viterbi("rust", data),
+                "kernel of the online detector (no matrix)": lambda x=x, n=n_obs: (
+                    native.OnlineDetector(n / 4, prior).update_many(x)
                 ),
             },
         )
@@ -800,10 +1022,15 @@ def breakdown(args):
         offline_breakdown(show)
     if {"offline_mv", "marginals_mv"} & set(args.workloads):
         offline_multivariate_breakdown(show)
+    scalar = {"offline_normal", "marginals_normal", "offline_poisson"}
+    if (scalar | {"marginals_poisson"}) & set(args.workloads):
+        offline_scalar_breakdown(show)
     if "online_mv" in args.workloads:
         multivariate_breakdown(show)
     if {"online_normal", "online_poisson"} & set(args.workloads):
         scalar_breakdown(show)
+    if "viterbi" in args.workloads:
+        viterbi_breakdown(show)
     if not {"online", "update", "update_many"} & set(args.workloads):
         return
     prior = ("student_t", *prior)

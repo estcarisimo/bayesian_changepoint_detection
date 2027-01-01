@@ -22,6 +22,12 @@ pub enum Error {
         /// The value it returned.
         value: f64,
     },
+    /// A hazard given as a table has no value at a run length that an
+    /// update reads.
+    HazardUndefined {
+        /// The first run length without a value.
+        run_length: usize,
+    },
     /// A prior parameter is outside its domain.
     InvalidPrior {
         /// The parameter name, as in the Python class of the model.
@@ -43,7 +49,7 @@ pub enum Error {
     },
     /// The likelihood given to a new detector has absorbed observations.
     UsedLikelihood,
-    /// The batch function received no observation.
+    /// A series has no observation.
     EmptyData,
     /// An observation is NaN or infinite.
     NonFiniteObservation {
@@ -68,9 +74,10 @@ pub enum Error {
     },
     /// No run length that the detector keeps has a finite, positive
     /// probability after an observation. Two things cause it. The squared
-    /// distance to the mean, divided by `beta`, overflows the state type for
-    /// every run length (in `f32` with `beta = 0.1`, a distance of about
-    /// `1e19`). Or the hazard is 0, so the run length only grows, and it passes
+    /// distance to the mean, in units of the scale of the model, overflows the
+    /// state type for every run length (for `StudentT` in `f32` with
+    /// `beta = 0.1`, a distance of about `1e19`, and less with a smaller
+    /// `beta`). Or the hazard is 0, so the run length only grows, and it passes
     /// `max_run_length`. A density below the smallest `f32` does not cause it.
     DegeneratePosterior {
         /// Position of the observation, as in `NonFiniteObservation`.
@@ -109,14 +116,24 @@ pub enum Error {
     /// The sum of the squared distances of the observations to their mean
     /// is beyond the range of `f64`.
     ScatterOverflow,
+    /// The sum of the squares of the observations is beyond the range of
+    /// `f64`, for a model that takes the squares and not the distances to
+    /// the mean.
+    SquaresOverflow,
+    /// A series has no value per observation.
+    ZeroDimensions,
+    /// The counts of a series sum to `2^53` or more. From there on an `f64`
+    /// does not hold every integer, so the count of a segment, a difference
+    /// of two prefix sums, would not be exact.
+    CountOverflow,
     /// A constant of the row products of the offline changepoint table is
     /// outside its domain.
     InvalidProductSettings,
-    /// An output buffer has the wrong length.
+    /// A slice, of a parameter or for output, has the wrong length.
     BufferLength {
-        /// The buffer, by the name of its parameter.
+        /// The slice, by the name of its parameter.
         name: &'static str,
-        /// The length the series needs.
+        /// The length it needs.
         expected: usize,
         /// The length it has.
         got: usize,
@@ -142,6 +159,9 @@ impl fmt::Display for Error {
                 f,
                 "the hazard at run length {run_length} must be a probability in [0, 1], got {value}"
             ),
+            Error::HazardUndefined { run_length } => {
+                write!(f, "the hazard has no value at run length {run_length}")
+            }
             Error::InvalidPrior { name, value } => {
                 write!(f, "prior parameter {name} is out of range: {value}")
             }
@@ -200,6 +220,16 @@ impl fmt::Display for Error {
             Error::ScatterOverflow => write!(
                 f,
                 "the squared distances of the observations to their mean overflow float64"
+            ),
+            Error::SquaresOverflow => {
+                write!(f, "the squares of the observations overflow float64")
+            }
+            Error::ZeroDimensions => {
+                write!(f, "data must hold at least one value per observation")
+            }
+            Error::CountOverflow => write!(
+                f,
+                "the counts sum to 2^53 or more, where float64 does not hold every integer"
             ),
             Error::InvalidProductSettings => write!(
                 f,

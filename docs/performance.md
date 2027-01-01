@@ -1,7 +1,6 @@
 # Performance
 
-Timings across versions, and accuracy on annotated real series.
-[Devices](devices.md) covers GPUs and memory.
+For GPUs and memory, see [Devices](devices.md).
 
 ## Speed
 
@@ -26,14 +25,13 @@ the original NumPy code, and 1.0.0 is the first PyTorch release.
 (a) This version also misses changes or reports wrong ones on this series.
 
 The 1.2.2 column comes from a later run, so compare it with the others only
-roughly. The offline code did not change between 1.2.0 and 1.2.2. The streaming
-row of that column works out to 144 µs per observation.
+roughly.
 
 ### 1.3.1 against 1.3.0
 
-The table above stops at 1.2.2. Version 1.3.0 changes nothing that affects its
-timings. Version 1.3.1 changes the offline table from 400 points on. One run on an Intel
-i5-5257U with 2 threads times both versions:
+Version 1.3.0 changes nothing that affects the timings above. Version 1.3.1
+fills the offline table faster from 400 points on. One run on an Intel i5-5257U
+with 2 threads times both:
 
 | Workload | 1.3.1 | 1.3.0 |
 |---|---|---|
@@ -41,38 +39,38 @@ i5-5257U with 2 threads times both versions:
 | Offline `StudentT`, 2,000 points | 1.6 s | 8.1 s |
 | Offline `MultivariateT`, 5-D, 1,000 points | 1.9 s | 2.6 s |
 
-Detections are the same in both. The online and streaming code did not change,
-so the differences between the two versions in their times, up to 1.8 times,
-are noise from that one run.
+Detections are the same in both, and the online and streaming code did not
+change. The noise of that run is large: the online and streaming times of the
+two versions differ by up to 1.8 times.
 
-The [benchmark README](https://github.com/hildensia/bayesian_changepoint_detection/blob/master/benchmarks/README.md#results)
-lists the other runs on that Intel machine. The
-[profile report](https://github.com/hildensia/bayesian_changepoint_detection/blob/master/benchmarks/results/2026-12-29-intel-i5-5257u-profile.md)
+The [profile report](https://github.com/hildensia/bayesian_changepoint_detection/blob/master/benchmarks/results/2026-12-29-intel-i5-5257u-profile.md)
 says what limits each detector.
 
-### Rust backend against Torch
+### Rust backend against PyTorch
 
-`backend="rust"` runs the `StudentT` and `MultivariateT` detectors, online
-and offline, and the online `NormalKnownVariance` and `Poisson` in a compiled
-extension. It is experimental, and [Usage](usage.md#rust-backend-experimental)
-says how to build it. Medians of 7 runs on an Intel i5-5257U with 1 thread, on
+`backend="rust"` runs the `StudentT`, `MultivariateT`, `NormalKnownVariance`
+and `Poisson` detectors, online and offline, in a compiled extension. Offline
+it also runs `IndependentFeaturesLikelihood` and `FullCovarianceLikelihood`. It is
+experimental, and [Usage](usage.md#rust-backend-experimental) describes it.
+Medians of 7 runs on an Intel i5-5257U with 1 thread, on
 the code after 1.3.1, with the two backends alternating in new processes:
 
-| Workload | Torch | Rust | Speedup |
+| Workload | PyTorch | Rust | Speedup |
 |---|---|---|---|
-| Online, 1,000 points | 323 ms | 21.4 ms | 15.0 |
-| Online, 5,000 points | 2.50 s | 0.472 s | 5.3 |
-| Streaming `update`, 50,000 points, `max_run_length=1000` | 20.5 s | 2.13 s | 9.6 |
-| Streaming `update_many`, the same series | 19.8 s | 1.78 s | 11.2 |
+| Online, 1,000 points | 396 ms | 22.3 ms | 17.7 |
+| Online, 5,000 points | 3.30 s | 0.512 s | 6.6 |
+| Streaming `update`, 50,000 points, `max_run_length=1000` | 25.2 s | 2.22 s | 11.3 |
+| Streaming `update_many`, the same series | 24.5 s | 1.83 s | 13.4 |
 | Offline table, 1,000 points | 641 ms | 92.3 ms | 6.9 |
 | Offline table, 2,000 points | 1.80 s | 0.382 s | 4.8 |
 | Offline marginals, 1,000 points | 271 ms | 42.1 ms | 6.4 |
 | Offline marginals, 4,000 points | 1.78 s | 0.553 s | 3.2 |
 
-The online `MultivariateT` on 5 dimensions, measured the same way on the code
-after that:
+The four online and streaming rows come from a later run than the offline rows.
 
-| Workload | Torch | Rust | Speedup |
+The online `MultivariateT` on 5 dimensions, measured the same way:
+
+| Workload | PyTorch | Rust | Speedup |
 |---|---|---|---|
 | Online, 1,000 points | 824 ms | 75.2 ms | 11.0 |
 | Online, 5,000 points | 10.9 s | 1.75 s | 6.2 |
@@ -81,17 +79,16 @@ after that:
 
 The offline `MultivariateT` on 5 dimensions, measured the same way:
 
-| Workload | Torch | Rust | Speedup |
+| Workload | PyTorch | Rust | Speedup |
 |---|---|---|---|
 | Offline table, 500 points | 518 ms | 38.6 ms | 13.6 |
 | Offline table, 1,000 points | 1.42 s | 0.148 s | 9.6 |
 | Offline marginals, 500 points | 427 ms | 46.6 ms | 9.2 |
 | Offline marginals, 1,000 points | 1.16 s | 0.175 s | 6.6 |
 
-The online `NormalKnownVariance` and `Poisson`, measured the same way on the
-code after that:
+The online `NormalKnownVariance` and `Poisson`, measured the same way:
 
-| Model | Workload | Torch | Rust | Speedup |
+| Model | Workload | PyTorch | Rust | Speedup |
 |---|---|---|---|---|
 | `NormalKnownVariance` | Online, 1,000 points | 306 ms | 14.7 ms | 20.8 |
 | `NormalKnownVariance` | Online, 5,000 points | 2.37 s | 0.319 s | 7.4 |
@@ -102,46 +99,91 @@ code after that:
 | `Poisson` | Streaming `update`, 10,000 points, `max_run_length=1000` | 3.85 s | 0.380 s | 10.1 |
 | `Poisson` | Streaming `update_many`, the same series | 3.82 s | 0.307 s | 12.5 |
 
+The online `StudentT` with `negative_binomial_hazard`, which Rust takes as a
+table of its values, measured the same way
+([report](https://github.com/hildensia/bayesian_changepoint_detection/blob/master/benchmarks/results/2026-12-31-intel-i5-5257u-rust-backend-hazard.md)):
+
+| Workload | Torch | Rust | Speedup |
+|---|---|---|---|
+| Online, 1,000 points | 470 ms | 23.1 ms | 20.4 |
+| Online, 5,000 points | 3.88 s | 0.498 s | 7.7 |
+| Streaming `update`, 10,000 points, `max_run_length=1000` | 5.70 s | 0.434 s | 13.1 |
+| Streaming `update_many`, the same series | 5.78 s | 0.350 s | 16.2 |
+
+`viterbi_changepoints` with the online `StudentT` and a constant hazard,
+measured the same way
+([report](https://github.com/hildensia/bayesian_changepoint_detection/blob/master/benchmarks/results/2026-12-31-intel-i5-5257u-rust-backend-viterbi.md)).
+Its memory grows by 286 MiB during the call on Torch at 5,000 points, and by
+0.1 MiB on Rust:
+
+| Workload | Torch | Rust | Speedup |
+|---|---|---|---|
+| MAP segmentation, 1,000 points | 398 ms | 14.6 ms | 27.5 |
+| MAP segmentation, 5,000 points | 3.30 s | 0.358 s | 9.3 |
+
+The offline `NormalKnownVariance` and `Poisson`, measured the same way:
+
+| Model | Workload | PyTorch | Rust | Speedup |
+|---|---|---|---|---|
+| `NormalKnownVariance` | Offline table, 1,000 points | 606 ms | 96.0 ms | 6.4 |
+| `NormalKnownVariance` | Offline table, 2,000 points | 1.75 s | 0.397 s | 4.4 |
+| `NormalKnownVariance` | Offline marginals, 1,000 points | 220 ms | 30.7 ms | 7.2 |
+| `NormalKnownVariance` | Offline marginals, 4,000 points | 1.33 s | 0.369 s | 3.6 |
+| `Poisson` | Offline table, 1,000 points | 552 ms | 103 ms | 5.4 |
+| `Poisson` | Offline table, 2,000 points | 1.64 s | 0.411 s | 4.0 |
+| `Poisson` | Offline marginals, 1,000 points | 194 ms | 47.9 ms | 4.0 |
+| `Poisson` | Offline marginals, 4,000 points | 1.33 s | 0.619 s | 2.2 |
+
+The offline `IndependentFeaturesLikelihood` and `FullCovarianceLikelihood` on
+5 dimensions, and the offline `StudentT`, `NormalKnownVariance` and `Poisson` on
+5 dimensions, measured the same way:
+
+| Model | Workload | Torch | Rust | Speedup |
+|---|---|---|---|---|
+| `IndependentFeaturesLikelihood` | Offline table, 1,000 points | 696 ms | 128 ms | 5.5 |
+| `IndependentFeaturesLikelihood` | Offline marginals, 1,000 points | 441 ms | 140 ms | 3.1 |
+| `FullCovarianceLikelihood` | Offline table, 1,000 points | 1.52 s | 0.228 s | 6.6 |
+| `FullCovarianceLikelihood` | Offline marginals, 1,000 points | 1.19 s | 0.324 s | 3.7 |
+| `StudentT` | Offline table, 1,000 points | 619 ms | 115 ms | 5.4 |
+| `StudentT` | Offline table, 2,000 points | 1.85 s | 0.462 s | 3.9 |
+| `StudentT` | Offline marginals, 1,000 points | 347 ms | 103 ms | 3.4 |
+| `StudentT` | Offline marginals, 4,000 points | 3.04 s | 1.50 s | 2.0 |
+| `NormalKnownVariance` | Offline table, 1,000 points | 607 ms | 99.4 ms | 6.1 |
+| `NormalKnownVariance` | Offline table, 2,000 points | 1.75 s | 0.375 s | 4.7 |
+| `NormalKnownVariance` | Offline marginals, 1,000 points | 272 ms | 48.6 ms | 5.6 |
+| `NormalKnownVariance` | Offline marginals, 4,000 points | 2.13 s | 0.655 s | 3.3 |
+| `Poisson` | Offline table, 1,000 points | 1.29 s | 0.294 s | 4.4 |
+| `Poisson` | Offline table, 2,000 points | 5.35 s | 1.26 s | 4.2 |
+| `Poisson` | Offline marginals, 1,000 points | 299 ms | 126 ms | 2.3 |
+| `Poisson` | Offline marginals, 4,000 points | 3.03 s | 1.88 s | 1.6 |
+
 The speedup is the median of the ratios within each round.
 
 - **Detections.** Both backends report the same changepoints in every run.
 - **Precision.** The online and streaming state is float32 on both backends,
   and the offline functions are float64 on both.
-- **Latency.** One streaming `update` takes 40 µs at the median and 64 µs at
-  the 99th percentile on Rust, against 396 µs and 726 µs on Torch.
+- **Latency.** One streaming `update` takes 42 µs at the median and 64 µs at
+  the 99th percentile on Rust, against 486 µs and 844 µs on PyTorch.
 - **Memory.** The offline table at 2,000 points peaks at 322 MiB on Rust and
-  464 MiB on Torch. The online and streaming peaks are within 6 MiB of each
-  other, except `update_many` (245 MiB on Rust, 272 MiB on Torch).
+  464 MiB on PyTorch. The online and streaming peaks are within 7 MiB of each
+  other, except `update_many` (245 MiB on Rust, 274 MiB on PyTorch).
 - **Import.** The package still imports PyTorch. It loads in 3.5 s without the
   extension and 3.6 s with it, and the ranges overlap.
 
 Part of the speedup is less arithmetic, not a faster language. The Rust code
-computes the Student-t constant of each run length once, where Torch computes
+computes the Student-t constant of each run length once, where PyTorch computes
 it at every step, and the offline table skips the half of the transition
-matrix that is zero. The profile report put upper bounds on a native core at
-the same arithmetic: 6 to 7 times for streaming, 8 to 9 and about 3 times
-online at 1,000 and 5,000 points, 2.7 times for the offline table at 1,000
-points and about 9 times for its marginals. Only the marginals stay below
-their bound.
+matrix that is zero.
 
-The reports for the
-[online detectors](https://github.com/hildensia/bayesian_changepoint_detection/blob/master/benchmarks/results/2026-12-29-intel-i5-5257u-rust-backend.md)
-and the
-[offline functions](https://github.com/hildensia/bayesian_changepoint_detection/blob/master/benchmarks/results/2026-12-29-intel-i5-5257u-rust-backend-offline.md)
-have the ranges, the agreement between the backends and what limits each one.
-The reports for the
-[online `MultivariateT`](https://github.com/hildensia/bayesian_changepoint_detection/blob/master/benchmarks/results/2026-12-30-intel-i5-5257u-rust-backend-multivariate.md),
-the
-[offline `MultivariateT`](https://github.com/hildensia/bayesian_changepoint_detection/blob/master/benchmarks/results/2026-12-30-intel-i5-5257u-rust-backend-offline-multivariate.md)
-and
-[`NormalKnownVariance` and `Poisson`](https://github.com/hildensia/bayesian_changepoint_detection/blob/master/benchmarks/results/2026-12-30-intel-i5-5257u-rust-backend-scalar.md)
-have the same.
+The [benchmark README](https://github.com/hildensia/bayesian_changepoint_detection/blob/master/benchmarks/README.md#results)
+links the report of each table, with the ranges, the agreement between the
+backends, and what limits each one.
 
 ### Offline, probability at each position only
 
 `offline_changepoint_marginals` returns what `torch.exp(Pcp).sum(0)` gives,
 without the changepoint table. Measured on an Intel i5-5257U with 2 threads and
-PyTorch 2.15, `StudentT` and `const_prior(p=1 / (T + 1))`:
+PyTorch 2.15, `StudentT` and `partial(bcpd.const_prior, p=1 / (T + 1))`:
 
 | Series | `offline_changepoint_detection` | `offline_changepoint_marginals` |
 |---|---|---|
@@ -170,9 +212,7 @@ default settings.
 | This library, online, `get_map_changepoints` | 0.571 | 0.566 |
 | This library, offline | **0.739** | **0.664** |
 
-`offline_changepoint_marginals` gives the offline row exactly. On each of the 31
-series that the offline detector runs on, it reports the same changepoints, with
-probabilities within 3.2e-12 of those of `offline_changepoint_detection`.
+`offline_changepoint_marginals` gives the offline row exactly.
 
 For a finished series, use the offline detector. `get_map_changepoints` reports
 changes as the data arrive. Without hindsight, trends and slow drifts restart

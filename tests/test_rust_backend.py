@@ -29,7 +29,6 @@ from bayesian_changepoint_detection import (
     changepoint_probabilities,
     constant_hazard,
     get_map_changepoints,
-    negative_binomial_hazard,
     offline_likelihoods,
     online_changepoint_detection,
     online_likelihoods,
@@ -241,13 +240,6 @@ def test_underflow_gives_one_changepoint_in_the_batch_detector():
 # --- models and arguments that the extension does not support ----------------
 
 
-class CustomPartial(partial):
-    """A subclass may compute anything, as a likelihood subclass may."""
-
-    def __call__(self, r):
-        return torch.clamp((r + 1) / 100, max=0.5)
-
-
 class CustomStudentT(online_likelihoods.StudentT):
     """A subclass may compute anything, so it is not a ``StudentT`` here."""
 
@@ -259,17 +251,6 @@ def used_likelihood():
 
 
 UNSUPPORTED = {
-    "lambda": (lambda r: constant_hazard(50, r), None, "constant_hazard, lam"),
-    "negative-binomial": (
-        partial(negative_binomial_hazard, 3, 0.02),
-        None,
-        "constant_hazard, lam",
-    ),
-    "partial-subclass": (
-        CustomPartial(constant_hazard, 50),
-        None,
-        "constant_hazard, lam",
-    ),
     "subclass": (
         None,
         CustomStudentT,
@@ -376,7 +357,7 @@ def test_a_partial_that_torch_cannot_call_raises_what_torch_raises(
         run(hazard_function, online_likelihoods.StudentT(device="cpu"))
 
 
-# --- the extension is optional -----------------------------------------------
+# --- a source tree without the extension ------------------------------------
 
 
 @pytest.mark.behavior
@@ -390,9 +371,8 @@ def test_a_partial_that_torch_cannot_call_raises_what_torch_raises(
     ],
 )
 def test_a_missing_extension_says_how_to_build_it(run, likelihood, monkeypatch):
-    # None makes the import system raise ModuleNotFoundError for this name.
-    monkeypatch.setitem(sys.modules, "bayesian_changepoint_rust", None)
-    with pytest.raises(ImportError, match=r"pip install \./libbcpd/python"):
+    monkeypatch.setattr(_rust_backend, "_native", None)
+    with pytest.raises(ImportError, match=r"pip install -e \."):
         run(hazard(50), likelihood(device="cpu"))
     # The default backend does not need it.
     online_changepoint_detection(
@@ -404,11 +384,32 @@ def test_a_missing_extension_says_how_to_build_it(run, likelihood, monkeypatch):
 
 
 @pytest.mark.behavior
-def test_importing_the_package_does_not_import_the_extension():
-    script = (
-        "import sys, bayesian_changepoint_detection; "
-        "sys.exit('bayesian_changepoint_rust' in sys.modules)"
+def test_the_package_imports_without_the_extension():
+    # A checkout that was never built. None makes the import system raise
+    # ModuleNotFoundError for this name.
+    script = """
+import sys
+sys.modules["bayesian_changepoint_detection._native"] = None
+import torch
+import bayesian_changepoint_detection as bcpd
+from functools import partial
+
+def run(**backend):
+    return bcpd.online_changepoint_detection(
+        torch.zeros(5),
+        partial(bcpd.constant_hazard, 50),
+        bcpd.StudentT(device="cpu"),
+        device="cpu",
+        **backend,
     )
+
+run()
+try:
+    run(backend="rust")
+except ImportError as error:
+    sys.exit("pip install -e ." not in str(error))
+sys.exit(1)
+"""
     assert subprocess.run([sys.executable, "-c", script]).returncode == 0
 
 

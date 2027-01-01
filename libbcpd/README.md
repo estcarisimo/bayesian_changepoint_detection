@@ -1,57 +1,57 @@
 # Rust core
 
 `libbcpd/` is a Cargo workspace with two crates. Both are experimental, and
-neither is published.
+neither is published on crates.io.
 
 - `bcpd` computes Bayesian changepoint detection. The online recursion
   (Adams and MacKay 2007) has the semantics of the Python detectors
   `online_changepoint_detection` and `OnlineChangepointDetector`, with four
   likelihoods: a univariate and a multivariate Student-t, a Normal with known
-  variance, and a Poisson. The offline recursions
+  variance, and a Poisson. `viterbi_changepoints` returns the most probable
+  sequence of run lengths under the same model, as the Python function of
+  that name does. The offline recursions
   (Fearnhead 2006) have the semantics of `offline_changepoint_detection` and
-  `offline_changepoint_marginals`, with the two Student-t likelihoods.
+  `offline_changepoint_marginals`, with the same four likelihoods and the two
+  models of Xuan and Murphy (2007) whose prior scale comes from the segment.
 - `bcpd-python` wraps `bcpd` for Python, with PyO3 and rust-numpy. Maturin
-  builds it into the extension module `bayesian_changepoint_rust`, which the
-  Python package loads when a caller passes `backend="rust"`.
+  builds it into `bayesian_changepoint_detection._native`, the extension
+  module behind `backend="rust"`.
 
-`bcpd` has no Python, PyO3 or NumPy dependency, so another Rust project
-can depend on it directly. Its one dependency is `libm`, for the log-gamma
-function that `std` does not have.
+Another Rust project can depend on `bcpd` directly. Its one dependency is
+`libm`, for the log-gamma function that `std` does not have.
 
 ## Build the Python extension
 
 Install a [Rust toolchain](https://rustup.rs), 1.85 or later. Then run this
-command from the repository root, in the Python environment that has
-`bayesian-changepoint`:
+command from the repository root:
 
 ```bash
-pip install ./libbcpd/python
+pip install -e .
 ```
 
-`pip` downloads Maturin and builds with optimization. If you call Maturin
-yourself, pass `--release`, because `maturin develop` builds without
-optimization by default. `bayesian_changepoint_rust.BUILD_PROFILE` says which
+`pip` downloads Maturin, builds with optimization and puts the module in
+`bayesian_changepoint_detection/`. If you call Maturin yourself, pass
+`--release`, because `maturin develop` builds without optimization by
+default. `bayesian_changepoint_detection._native.BUILD_PROFILE` says which
 build you have.
 
 The module uses the stable ABI of CPython (`abi3`), so one build loads on
 CPython 3.9 and later. A free-threaded CPython cannot load it. [What CI checks](#what-ci-checks)
 lists the platforms where the build is tested.
 
-Run the Python suite after a change to either crate. The tests of the Rust
-backend skip themselves when the extension is not installed:
+Build again and run the Python suite after a change to either crate:
 
 ```bash
-pip install ./libbcpd/python && pytest
+pip install -e . && pytest
 ```
 
-The section "Rust backend" of [`docs/usage.md`](../docs/usage.md) describes
-the Python side: how to select the backend, which models it supports, and how
-its results differ from those of Torch.
+[`docs/usage.md`](../docs/usage.md#rust-backend-experimental) describes the
+Python side.
 
 ## The extension module
 
-The module has three functions and one class. The Python package is their
-only intended caller, and it must come from the same checkout.
+The module has four functions and one class. The Python package that holds
+it is their only intended caller.
 
 - `online_changepoint_detection(data, out, lam, likelihood)` writes the
   run-length matrix to `out` and returns the MAP run lengths. `data` has one
@@ -60,6 +60,9 @@ only intended caller, and it must come from the same checkout.
 - `OnlineDetector(lam, likelihood, max_run_length=None)` has `update(x)`,
   `update_many(data)`, `run_length_posterior()`, `t` and `map_run_length`.
   `update` takes a float or a vector of the model's dimension.
+- `viterbi_changepoints(data, lam, likelihood)` returns the run length on
+  the most probable path after each prefix of the series, and the log
+  probability of that path.
 - `likelihood` is a tuple that starts with the model's name:
   `("student_t", alpha, beta, kappa, mu)`,
   `("normal_known_variance", variance, mu, prior_variance)`,
@@ -76,14 +79,20 @@ only intended caller, and it must come from the same checkout.
   marginal probability of a changepoint at each position.
 - The `likelihood` of the offline functions is the same kind of tuple, with
   the parameters of the offline classes:
-  `("student_t", alpha0, beta0, kappa0, mu0)`, or
-  `("multivariate_t", dof0, kappa0, mu0, Psi0)`.
+  `("student_t", alpha0, beta0, kappa0, mu0)`,
+  `("normal_known_variance", variance, mu0, prior_variance)`,
+  `("poisson", alpha0, beta0)`,
+  `("multivariate_t", dof0, kappa0, mu0, Psi0)`, `("independent_features",)`
+  or `("full_covariance",)`. The first three give every dimension of the
+  series the same prior and sum the log marginals of the dimensions.
 
-The online state is `f32`, as in Torch, and the offline functions are `f64`.
+The online state is `f32`, as in Torch. The offline functions and
+`viterbi_changepoints` are `f64`.
 The module reads a contiguous float64 array in place and copies any other
 layout once. Native loops release the GIL. The online loops take it back every
-256 observations and the offline loops every 64 rows, so Ctrl-C works during a
-long call. Do not write to the input array from another thread during a call.
+256 observations, and the offline loops and `viterbi_changepoints` every 64
+rows or observations, so Ctrl-C works during a long call. Do not write to the
+input array from another thread during a call.
 
 ### Names
 
@@ -91,15 +100,9 @@ long call. Do not write to the input array from another thread during a call.
   `libbcpd` and the crate is `bcpd`, because Cargo prefixes the library
   artifact of a crate with `lib`: a crate named `libbcpd` would build
   `liblibbcpd.rlib`.
-- The distribution `bayesian-changepoint-rust` and the module
-  `bayesian_changepoint_rust` have the same name, so `pip list` and a
-  traceback point at each other. The prefix is the name of the main
-  distribution, and the suffix is the value of `backend`. Those two names are
-  provisional until a release decides them. A short name such as `bcp` could
-  be confused with the R package `bcp`, which implements another algorithm.
-
-The classifier `Private :: Do Not Upload` in `python/pyproject.toml` makes
-PyPI reject an upload by mistake.
+- The underscore of the extension module `_native` marks it as private.
+- A short name such as `bcp` could be confused with the R package `bcp`,
+  which implements another algorithm.
 
 ## Use the Rust crate
 
@@ -122,7 +125,14 @@ for x in &data {
 }
 ```
 
-`Hazard` and `Likelihood` are traits. `ConstantHazard` is the one hazard.
+`Hazard` and `Likelihood` are traits. The hazards are `ConstantHazard` and a
+table of probabilities, `[f64]` or `Vec<f64>`, whose entry `r` is the hazard
+at run length `r`. A series of `n` observations reads `n` entries, and a
+detector with `max_run_length = k` reads `k + 1`. An update that needs an
+entry past the end fails with `Error::HazardUndefined`, and
+`OnlineDetector::hazard_mut` reaches a `Vec<f64>` to extend it. The Python
+package evaluates every hazard function but `constant_hazard` into such a
+table.
 The likelihoods are `StudentT`, `NormalKnownVariance` and `Poisson`, whose
 observation is an `f64`, and `MultivariateT`, whose observation is a `[f64]`
 of the model's dimension:
@@ -137,10 +147,29 @@ The state type is `f32` or `f64`. Observations and prior parameters are
 `f64` in both cases. `cargo doc --open` has the
 full reference, and the crate documentation names the data shapes.
 
+`viterbi_changepoints` takes the same series, hazard and likelihood, and
+returns the most probable sequence of run lengths:
+
+```rust
+use bcpd::viterbi_changepoints;
+
+let likelihood = StudentT::<f64>::new(0.1, 0.01, 1.0, 0.0)?;
+let path = viterbi_changepoints(&data, hazard, likelihood)?;
+let run_length_after_10 = path.run_lengths()[10];
+let starts = path.changepoints(); // where the run length is 0
+let log_probability = path.log_probability(); // of the path and the series
+```
+
 The offline functions take a `SegmentLikelihood` and a `LengthPrior`. The
-trait has two implementations: `SegmentStudentT`, and `SegmentMultivariateT`,
-whose constructor takes the observations one after the other with `dof`,
-`kappa`, `mu` and the scale matrix by rows.
+trait has seven implementations. `SegmentStudentT`,
+`SegmentNormalKnownVariance` and `SegmentPoisson` take a univariate series and
+the prior parameters of their online counterparts, in the same order.
+`PerDimension` holds one of these three per dimension of a multivariate
+series and sums their log marginals. The constructor of
+`SegmentMultivariateT` takes the observations one after the other with `dof`,
+`kappa`, `mu` and the scale matrix by rows. `SegmentIndependentFeatures` and
+`SegmentFullCovariance` take the observations one after the other and the
+number of dimensions.
 
 ```rust
 use bcpd::{offline_changepoint_detection, offline_changepoint_marginals, LengthPrior, SegmentStudentT};
@@ -165,8 +194,22 @@ let log_evidence = tables.log_evidence()[0];
 - `max_run_length` drops the longer run lengths after each update and
   renormalizes the rest, as `OnlineChangepointDetector` does.
 - `ConstantHazard::new` rejects `lam` below 1 and NaN.
+- A hazard outside `[0, 1]` or NaN is `Error::HazardOutOfRange`, when the
+  detector first reads that run length. The Python detectors do not check
+  it.
 - Means are kept relative to the first observation, so data near `1e10`
   keep their changepoints.
+
+`viterbi_changepoints` matches the Python function in these ways:
+
+- Entry `t` of the path is the run length after `t` observations, and a
+  changepoint is an index `t >= 1` where it is 0.
+- A tie goes to the smallest run length, as `torch.argmax` decides: among the
+  run lengths that a changepoint can come from, and among those the path can
+  end at.
+- The transition after the last observation counts. With a hazard of 1/2 or
+  more the path therefore ends with a changepoint at index `n`, where the
+  series has no observation.
 
 The offline functions match in these ways:
 
@@ -175,9 +218,30 @@ The offline functions match in these ways:
 - The sum over segment ends is exact. There is no `truncate`.
 - The same entries are finite, including those below `exp(-745)`, and a suffix
   with zero evidence gives `-inf` and never NaN.
-- `SegmentStudentT` takes prefix sums on the data minus their mean, and
-  `SegmentMultivariateT` takes every observation minus the first one of its
-  row. So data near `1e10` keep their marginal likelihoods.
+- Data near `1e10` keep their marginal likelihoods. `SegmentStudentT` and
+  `SegmentNormalKnownVariance` take prefix sums on the data minus their mean,
+  and `SegmentMultivariateT` takes every observation minus the first one of
+  its row. A regime far from the mean of the series is under "What differs
+  from the Python detectors".
+- `SegmentPoisson` takes prefix sums of the raw counts and of the logarithms
+  of their factorials, as the Python class does, and the factorials are part
+  of the value. Both take `lgamma(alpha + S) - lgamma(alpha)` and
+  `alpha ln(beta) - (alpha + S) ln(beta + m)` without the cancellation of a
+  large `alpha`. With `alpha0 = 1e6`, over every segment of a series of 60
+  counts, the crate is within 9.5e-13 nats of 60-digit arithmetic and the
+  Python class within 9.7e-13.
+- `SegmentIndependentFeatures`, `SegmentFullCovariance` and the Python
+  classes take a row relative to its first observation, and the scatter
+  around the mean grows by one non-negative term per observation. On a
+  series with level shifts of 300 standard deviations both backends stay
+  within 4.5e-11 nats of exact arithmetic. On the three series of
+  `tests/test_offline_distant_regimes.py` with a regime at `1e8` next to one
+  at 0 both stay within 4.5e-13 nats.
+- `SegmentFullCovariance` and the Python class factor `v0 I` plus the
+  scatter matrix for every segment, in `O(dims^3)` operations, because the
+  prior variance `v0` changes with the segment. `v0` is at least the trace of
+  the scatter over the number of values, so the condition number of the sum
+  is at most that number plus 1, and the factor exists.
 
 ## What differs from the Python detectors
 
@@ -219,14 +283,12 @@ ways:
 - The state of a run length is the Cholesky factor of the inverse scale
   matrix, and each observation updates it with plane rotations (Gill, Golub,
   Murray and Saunders 1974). Torch keeps the matrix and factors it at every
-  step, adds a multiple of the identity when the factorization fails, and
+  step. When the factorization fails, it adds a multiple of the identity, and
   raises `LinAlgError` when that fails too. The crate never needs either.
 - `MultivariateT::new` rejects `dof` at or below `dims - 1`, a `kappa` that is
   not positive and finite, a `mu` that is not finite and a `scale_inv` that is
-  not positive definite. The Python class accepts them. Torch raises
-  `ValueError` at the first observation for `dof` and `kappa`. For the
-  matrix it adds a multiple of the identity and runs, or raises `LinAlgError`
-  when that does not make it positive definite.
+  not positive definite. The Python class accepts them, and Torch raises
+  `ValueError` at the first observation for `dof` and `kappa`.
 - A run length whose statistics overflow the state type gets probability 0,
   and the rest of the posterior is kept.
 - Up to 16 dimensions an `update` with `max_run_length` allocates nothing.
@@ -237,15 +299,29 @@ ways:
   `MemoryError`. Torch allocates as the stream grows.
 
 Both run the recursion on logarithms, so a predictive density below the
-float32 range keeps its run length (`torch_underflow.txt`). Up to 1.3.1 the
-Torch detectors multiplied probabilities and returned zeros there. Both also
+float32 range keeps its run length (`torch_underflow.txt`). Both also
 reject an `update` that cannot produce a finite posterior and leave the
-detector unchanged: the crate returns `Error::DegeneratePosterior`, Torch
-raises `ValueError`. One cause is an observation whose squared distance to
-the mean, divided by `beta`, overflows the state type for every run length.
-With `f32` state and `beta = 0.1` that distance is about `1e19`, and a
-smaller `beta` lowers it. The other cause is `lam = inf` with a
-`max_run_length` that the stream passes.
+detector unchanged: the crate returns `Error::DegeneratePosterior`, whose
+documentation has the two causes, and Torch raises `ValueError`.
+
+`viterbi_changepoints` differs from the Python function in these ways:
+
+- It keeps the scores of one prefix of the series and one predecessor per
+  observation, in `O(n)` memory. Torch fills two tables of `(n + 1)^2`
+  entries, 12 bytes per entry.
+- The extension runs it in `f64`, statistics of the likelihood included.
+  Torch keeps both in float32, so its path can differ from the best one
+  where two paths are closer than the rounding of its scores.
+- It subtracts the largest log density of each observation from all of them,
+  as the online recursion does, and keeps the sum of those terms apart for
+  the log probability. Torch adds the densities as they are. With
+  `NormalKnownVariance`, unit variances and data `1e5` from the prior mean,
+  the float32 scores of Torch lose the logarithm of the hazard, and its path
+  ends with a changepoint that the best path does not have.
+- It returns `Error::DegeneratePosterior` for an observation that no run
+  length can score, and `Error::HazardOutOfRange` for a hazard that is no
+  probability. Torch returns a path in both cases, with a changepoint at
+  every index after such an observation.
 
 The offline functions differ in these ways:
 
@@ -269,21 +345,64 @@ The offline functions differ in these ways:
   NaN. Torch does not check these inputs: depending on the input it raises a
   math domain error or returns NaN, `inf` or `-inf`.
 
+`SegmentNormalKnownVariance` and `SegmentPoisson` differ from the Python
+classes in these ways:
+
+- Both take a univariate series, as `SegmentStudentT` does. The Python
+  classes take several dimensions and sum their log marginals. `PerDimension`
+  does the same with one model per dimension, and the extension always wraps
+  the three models in it. It takes one prior for every dimension, and the
+  Python package rejects an `mu0` that is a tensor of several values, which
+  the Python classes broadcast. An error that names an
+  observation is that of the first such observation over all the dimensions.
+- `SegmentNormalKnownVariance::new` rejects a `variance` or a `prior_variance`
+  that is infinite, a `prior_variance` whose product with the number of
+  observations is infinite, and a `mu` that is not finite. It also rejects a
+  series whose squared distances to its mean overflow `f64`. The Python class
+  accepts these inputs and returns NaN or `-inf` for the segments they
+  affect.
+- `SegmentPoisson::new` rejects an `alpha` or a `beta` that is infinite, and
+  an `alpha` so large that `alpha ln(1 + n / beta)` is infinite. The Python
+  class returns NaN for an infinite prior. From an `alpha0` of about 2.6e305
+  its `lgamma(alpha0)` raises `OverflowError`, where the crate returns finite
+  values.
+- `SegmentPoisson::new` rejects counts that sum to `2^53` or more with
+  `Error::CountOverflow`. From there an `f64` does not hold every integer, so
+  the count of a segment would not be exact. The Python class accepts them
+  and rounds the sums.
+- Both backends reject a value that is negative or has a fractional part. The
+  error of the crate, `Error::NotACount`, names its position.
+- `SegmentStudentT` and `SegmentNormalKnownVariance` take the scatter of a
+  segment as a difference of prefix sums of the data minus the mean of the
+  series. The difference cancels in a segment far from that mean. The Python
+  classes take the scatter relative to the first observation of the segment,
+  as `SegmentIndependentFeatures` does. On the series of
+  `tests/test_offline_distant_regimes.py` with a noisy regime at `1e8` next
+  to one at 0, the crate is off by up to 0.65 nats (`SegmentStudentT`) and
+  12 nats (`SegmentNormalKnownVariance`) against exact arithmetic. The
+  Python classes are within 1.1e-13 nats and within 4.2e-16 of the value.
+- `SegmentPoisson` takes `lgamma(alpha + S) - lgamma(alpha)` from the
+  `log_rising` of the online `Poisson`, which multiplies the factors for a
+  count up to 16. The Python class takes the difference of two `lgamma`
+  values below a shape of 1,000 and Stirling's series from there.
+- With counts near `1e10` the terms of the Poisson marginal are near `1e13`
+  on both backends. On the segments of `tests/test_offline_large_offsets.py`
+  the crate is within 3.3e-12 of the value, relative, and the Python class
+  within 3.4e-12.
+
 `SegmentMultivariateT` differs from the Python class in these ways:
 
-- It keeps no prefix sums. A row holds the Cholesky factor of the prior scale
-  matrix plus the scatter of the segment, and each observation adds one term
-  of rank one to it, with the plane rotations of the online `MultivariateT`.
-  One segment costs `O(dims^2)` operations. The Python class takes the scatter
-  as a difference of prefix sums of outer products and factors it per segment.
-- That difference can come out indefinite to rounding, for example with a
-  regime at `1e8` next to one at 0. The Python class then sets the negative
-  eigenvalues of the scatter to 0, and falls back to `slogdet` if the
-  factorization still fails. The sum of the crate has no negative term, so its
-  factor keeps a positive diagonal and it needs no fallback. On the three
-  such series of `tests/test_offline_large_offsets.py` the crate stays within
-  4.4e-11 of the exact value, relative, and the Python class is off by 30 to
-  51 nats. On the three of the fixtures the crate stays within 9.1e-11.
+- A row holds the Cholesky factor of the prior scale matrix plus the scatter
+  of the segment, and each observation adds one term of rank one to it, with
+  the plane rotations of the online `MultivariateT`. One segment costs
+  `O(dims^2)` operations. The Python class sums the same terms of rank one
+  along the row and factors the sum per segment. Where a pivot of that factor
+  has lost digits, it factors the row again with QR decompositions that join
+  the factors of the terms in `log2(m)` rounds.
+- A segment that holds a regime at `1e8` and one at 0 has a scale matrix of
+  condition number near `1e16`. On the three such series of
+  `tests/test_offline_distant_regimes.py` the crate stays within 1.8e-10 of
+  the exact value, relative, and the Python class within 1.3e-9.
 - `SegmentMultivariateT::new` rejects `dof` at or below `dims - 1`, a `kappa`
   that is not positive and finite, a `mu` that is not finite and a scale
   matrix whose lower triangle has no Cholesky factor. The Python package
@@ -291,6 +410,14 @@ The offline functions differ in these ways:
   class checks none of these.
 - A segment whose prior mean is so far from the data, in units of the scale
   matrix, that the square of the distance overflows `f64` gets `-inf`.
+
+`SegmentIndependentFeatures` and `SegmentFullCovariance` differ from the
+Python classes `IndependentFeaturesLikelihood` and `FullCovarianceLikelihood`
+in these ways:
+
+- Both constructors reject a series whose squares overflow `f64`, with
+  `Error::SquaresOverflow`. The Python classes return `-inf` for every
+  segment.
 
 ## Run the checks
 
@@ -348,6 +475,16 @@ Their comparison with Torch and with a float64 recursion on `scipy` densities
 is in Python, in `tests/test_rust_scalar_likelihoods.py` and
 `tests/test_online_large_offsets.py`.
 
+`viterbi_changepoints`, with the four online likelihoods and three hazards:
+
+| Reference | Kind | `f64` state | `f32` state |
+| --- | --- | --- | --- |
+| Enumeration of all segmentations, the path | independent math | equal | equal |
+| The same, the log probability of the path | independent math | 2.5e-15 relative | 9.8e-8 relative |
+
+Its comparison with Torch and with a float64 NumPy recursion on `scipy`
+densities is in Python, in `tests/test_rust_viterbi.py`.
+
 The exact arithmetic row has the prior mean at the data. With the prior mean
 at 0, the posterior mean of a run lies between 0 and the data, and the state
 type cannot resolve it there. The `f64` state is then within 9.7e-7 at an
@@ -367,15 +504,29 @@ The offline recursions are `f64` only:
 | Exact rational arithmetic, a regime at `1e8` next to one at 0, multivariate | independent math | 9.1e-11 relative |
 | Enumeration of all segmentations, multivariate Student-t, three priors | independent math | 7.1e-15 |
 | `SegmentStudentT` with the same prior, 1 dimension | one formula, two paths | 2.1e-14 |
+| Chain rule of `scipy.stats.norm` predictives, Normal with known variance | independent math | 2.8e-14 |
+| Exact rational sums at offsets up to `1e10`, Normal with known variance | independent math | 8.9e-16 relative |
+| Chain rule of `scipy.stats.nbinom` predictives, Poisson | independent math | 2.0e-13 |
+| 60-digit arithmetic, Poisson counts at offsets up to `1e10` | independent math | 4.0e-12 relative |
+| 60-digit arithmetic, Poisson with `alpha = 1e6` | independent math | 9.1e-13 |
+| Enumeration of all segmentations, Normal with known variance and Poisson, three priors | independent math | 1.1e-14 |
+| Chain rule of `scipy` predictives of each dimension, the three scalar models on 3 dimensions | independent math | 2.3e-13 |
+| Chain rule of `scipy.stats.t` and `scipy.stats.multivariate_t` predictives, independent features and full covariance | independent math | 4.3e-14 |
+| Exact rational arithmetic, independent features and full covariance: offsets up to `1e10`, dimensions at `1e8`, `-1e8` and 5, a regime at `1e8` next to one at 0 | independent math | 7.4e-15 relative |
+| Enumeration of all segmentations, independent features and full covariance, three priors | independent math | 7.7e-15 |
+| `SegmentIndependentFeatures` on 1 dimension against `SegmentFullCovariance` | one formula, two paths | 7.1e-15 |
 | Enumeration on tabulated likelihoods, six sets of constants | independent math | 2.5e-14 relative |
 | Enumeration in log space, entries below `exp(-745)` | independent math | 4.5e-13 |
 | Torch tables, level shifts of 300 standard deviations | pins Torch (float64) | 5.6e-9 |
 
-On the series of the last row, the prefix sums of both backends lose digits.
-Against exact sums, the segment log likelihoods of both are off by up to 1.6e-8
-over a sample of the table (every 7th start, every 11th end).
-The multivariate tables are compared with Torch in the Python suite only
-(`tests/test_rust_offline_backend.py`).
+The Torch tables of the last row in the committed fixture are from version
+1.3.1, whose prefix sums lost digits on that series as those of the crate do.
+`make_fixtures.py` now writes them from a Torch that does not. Against exact sums, the
+segment log likelihoods of both were off by up to 1.6e-8 over a sample of the
+table (every 7th start, every 11th end). The Python class is now within
+2.3e-12.
+The tables of the other five models are compared with Torch in the Python
+suite only (`tests/test_rust_offline_backend.py`).
 
 The largest `f32` differences are on `torch_underflow` with the bound, where
 dropping the run lengths above it divides by a small retained mass. On the
@@ -391,34 +542,36 @@ Every pull request runs these jobs of `.github/workflows/ci.yml`.
 | --- | --- | --- |
 | `rust` | Linux x86-64 | `cargo fmt`, `cargo clippy` and `cargo test` on stable Rust |
 | `rust-msrv` | Linux x86-64 | `cargo test -p bcpd` and `cargo check -p bcpd-python` on the `rust-version` of `Cargo.toml` |
-| `rust-wheels` | Linux x86-64, Linux ARM64, macOS ARM64, Windows x86-64 | `cargo test -p bcpd`, a release wheel, and one run of that wheel on Python 3.9 in an environment with nothing but NumPy |
-| `rust-backend` | Linux x86-64 | The whole Python suite with the wheel, on Python 3.9 and on 3.13 |
-| `rust-backend` | Linux ARM64, macOS ARM64, Windows x86-64 | `pytest -k "rust or docs_code_blocks"` with the wheel, on Python 3.13 |
+| `test` | Linux x86-64 | The whole Python suite on an editable install, on Python 3.9 to 3.13 |
+| `wheels` | Linux x86-64, Linux ARM64, macOS ARM64, Windows x86-64 | `cargo test -p bcpd`, a release wheel of the distribution, and one run of both backends from that wheel on Python 3.9, outside the checkout |
+| `test-wheel` | Linux x86-64 | The whole Python suite against the installed wheel, on Python 3.9 and on 3.13 |
+| `test-wheel` | Linux ARM64, macOS ARM64, Windows x86-64 | `pytest -k "rust or docs_code_blocks"` against the installed wheel, on Python 3.13 |
+| `build` | Linux x86-64 | The sdist, `cargo test -p bcpd` from the unpacked sdist, a wheel built from the sdist, and one run of both backends from that wheel |
 
 That `-k` expression selects the modules `tests/test_rust_*.py`, the `rust`
 case of every test that takes the `backend` fixture, and the code blocks of the
 documentation. The Torch-only tests run on Linux x86-64 only.
 
-Windows runs less than the other platforms:
+Windows runs less than the other platforms. The job leaves out
+`tests/test_benchmark_performance.py`, because Windows has no `resource`
+module. No test checks there that Ctrl-C interrupts a native call, because the
+two that do need POSIX timers.
 
-- The job leaves out `tests/test_benchmark_performance.py`, because the
-  benchmark scripts import `resource`, a module that Windows does not have.
-- The two tests `test_a_signal_interrupts_a_native_call` skip themselves,
-  because they need POSIX timers. No test checks that Ctrl-C interrupts a
-  native call on Windows.
+`wheels` uploads one wheel per platform as the workflow artifact
+`wheel-<platform>`. No job of CI publishes a wheel. The `CD` workflow
+(`.github/workflows/cd.yml`) calls CI when a GitHub release is created, and
+uploads these wheels and the sdist of `build` to PyPI. "Releasing" in
+`CONTRIBUTING.md` has the steps. The Linux wheels are built in the
+`manylinux2014` container, so they need glibc 2.17 or later.
 
-`rust-wheels` uploads one wheel per platform as the workflow artifact
-`rust-wheel-<platform>`. No job publishes a wheel. The Linux wheels are built
-in the `manylinux2014` container, so they need glibc 2.17 or later.
-
-CI does not check macOS on Intel, Windows on ARM64, or Linux with musl.
+CI does not check macOS on Intel, Windows on ARM64, or Linux with musl, and a
+release has no wheel for them. `pip` builds the sdist there, where Torch has
+a wheel for the platform.
 
 ## Regenerate the fixtures
 
-`cargo test` reads reference results from `core/tests/fixtures/`. A
-Python script writes them from scipy, from the NumPy references of the
-Python suite and from the Torch detectors. Run it from the repository root
-after a change to a reference:
+`cargo test` reads reference results from `core/tests/fixtures/`. Write them
+again from the repository root after a change to a reference:
 
 ```bash
 PYTHONPATH=. python libbcpd/tools/make_fixtures.py
