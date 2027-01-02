@@ -33,25 +33,25 @@ from bayesian_changepoint_detection.priors import (
     geometric_prior,
     negative_binomial_prior,
 )
+from bayesian_changepoint_detection.torch import _rust_adapter
 from benchmarks.workloads import make_counts, make_data, offline_starts
 from tests._backends import needs_rust
 from tests.test_offline_transition_rows import _jumps
 
 # Largest difference of a log value between the backends, measured on the
-# series below: 4.1e-12 on the benchmark series, 6.8e-8 with level shifts of
-# 300 standard deviations (in Pcp, where the prefix sums of Rust lose digits:
-# against exact sums Rust is off by up to 1.6e-8 in P and Torch by 2.3e-12),
-# and 1.6e-12 at an offset of 1e10. With MultivariateT: 7.3e-12, 1.3e-9 (in
-# P, where Torch factors a sum that has lost digits) and 3.3e-12. With
-# NormalKnownVariance: 3.9e-12, 4.5e-8 (the prefix sums of Rust again) and
-# 1.4e-12. With Poisson: 1.5e-11 on the benchmark counts, and 1.4e-9 on
+# series below: 4.1e-12 on the benchmark series, 1.6e-12 with level shifts of
+# 300 standard deviations, and 1.4e-12 at an offset of 1e10. With
+# MultivariateT: 7.3e-12, 1.3e-9 (in P, where Torch factors a sum that has
+# lost digits) and 3.3e-12. With NormalKnownVariance: 3.4e-12, 1.1e-8 (in P,
+# at values near 2e7, so 8.2e-16 of the value) and 1.6e-12. With Poisson:
+# 1.5e-11 on the benchmark counts, and 1.4e-9 on
 # counts whose rate goes from 3 to 3,000, where the terms of the marginal
 # are near 5e6. With one of these three models or StudentT on 5 dimensions:
 # 2.5e-11. With IndependentFeaturesLikelihood and FullCovarianceLikelihood:
 # 3.6e-11, 4.2e-11 with the level shifts and 7.3e-12 at the offset.
 TOLERANCE = {
     "benchmark-1000": 1e-10,
-    "jumps-450": 1e-7,
+    "jumps-450": 1e-10,
     "offset-1e10": 1e-10,
     "mv-benchmark-600": 1e-10,
     "mv-jumps-450": 1e-8,
@@ -71,10 +71,6 @@ TOLERANCE = {
     "full-jumps-450": 1e-10,
     "full-offset-1e10": 1e-10,
 }
-
-# Largest difference of a marginal probability between the backends, where
-# it is above 1e-10. Measured: 1.1e-10, from the error of Rust above.
-SUMS_TOLERANCE = {"jumps-450": 1e-9}
 
 PRIORS = {
     "const": lambda n: partial(const_prior, p=1.0 / (n + 1)),
@@ -258,7 +254,7 @@ def test_tables_agree_with_torch(name, prior_name):
         Pcp_rust.exp().sum(0).numpy(),
         Pcp.exp().sum(0).numpy(),
         rtol=0,
-        atol=SUMS_TOLERANCE.get(name, 1e-10),
+        atol=1e-10,
     )
     assert offline_starts(Pcp_rust.exp().sum(0)) == offline_starts(Pcp.exp().sum(0))
 
@@ -475,7 +471,7 @@ def test_an_accelerator_is_rejected(run):
 @pytest.mark.behavior
 def test_an_unknown_backend_is_rejected():
     for function in (offline_changepoint_detection, offline_changepoint_marginals):
-        for bad in ("auto", "numpy", None):
+        for bad in ("automatic", "numpy", None):
             with pytest.raises(ValueError, match="backend must be one of"):
                 function(torch.zeros(5), PRIORS["const"](5), student_t(), backend=bad)
 
@@ -556,21 +552,21 @@ def test_observations_without_a_value_are_rejected(run):
 def test_the_prior_is_read_as_the_tuple_of_the_extension():
     # Runs without the extension: what it would receive.
     cpu = torch.device("cpu")
-    read = _rust_backend.parse_offline_model(student_t(mu0=2), cpu)
+    read = _rust_adapter.parse_offline_model(student_t(mu0=2), cpu)
     assert read(torch.zeros(4, 1)) == ("student_t", 1.0, 1.0, 1.0, 2.0)
-    read = _rust_backend.parse_offline_model(
+    read = _rust_adapter.parse_offline_model(
         normal_known_variance(variance=2, mu0=3, prior_variance=5), cpu
     )
     assert read(torch.zeros(4)) == ("normal_known_variance", 2.0, 3.0, 5.0)
-    read = _rust_backend.parse_offline_model(poisson(alpha0=2, beta0=3), cpu)
+    read = _rust_adapter.parse_offline_model(poisson(alpha0=2, beta0=3), cpu)
     assert read(torch.zeros(4, 1)) == ("poisson", 2.0, 3.0)
     # The same prior for every dimension.
     assert read(torch.zeros(4, 3)) == ("poisson", 2.0, 3.0)
-    read = _rust_backend.parse_offline_model(independent_features(), cpu)
+    read = _rust_adapter.parse_offline_model(independent_features(), cpu)
     assert read(torch.zeros(4, 3)) == ("independent_features",)
-    read = _rust_backend.parse_offline_model(full_covariance(), cpu)
+    read = _rust_adapter.parse_offline_model(full_covariance(), cpu)
     assert read(torch.zeros(4)) == ("full_covariance",)
-    read = _rust_backend.parse_offline_model(multivariate_t(), cpu)
+    read = _rust_adapter.parse_offline_model(multivariate_t(), cpu)
     assert read(torch.zeros(4, 2)) == (
         "multivariate_t",
         3.0,
@@ -579,7 +575,7 @@ def test_the_prior_is_read_as_the_tuple_of_the_extension():
         [3.0, 0.0, 0.0, 3.0],
     )
     assert read(torch.zeros(4)) == ("multivariate_t", 2.0, 1.0, [0.0], [2.0])
-    read = _rust_backend.parse_offline_model(
+    read = _rust_adapter.parse_offline_model(
         multivariate_t(dof0=4.5, kappa0=2, mu0=torch.tensor(0.5), Psi0=ODD_PSI0), cpu
     )
     assert read(torch.zeros(4, 3)) == (

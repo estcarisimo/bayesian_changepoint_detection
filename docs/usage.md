@@ -88,8 +88,9 @@ returns the most probable run length after each.
 
 Both online detectors and `viterbi_changepoints` can run in a compiled
 extension module instead of PyTorch. Ask for it with `backend="rust"`. The default is `backend="torch"`, and
-neither backend falls back to the other. The offline functions take
-[the same argument](#on-the-rust-backend).
+neither backend falls back to the other.
+[`backend="auto"`](#let-the-library-choose-the-backend) chooses between them.
+The offline functions take [the same argument](#on-the-rust-backend).
 
 The first release with the module is 1.4.0. Until it is on PyPI,
 [install from source](installation.md#install-from-source).
@@ -184,6 +185,62 @@ divided by `beta`, overflows float32 for every run length. With `beta=0.1` that
 distance is about 1e19, and a smaller `beta` lowers it. The other is `lam=inf`
 once the stream is longer than `max_run_length`.
 
+### Let the library choose the backend
+
+`backend="auto"` runs a call on Rust if the extension is installed and supports
+the call, and on PyTorch otherwise. Every function and class that takes
+`backend` accepts it, the offline functions included.
+
+```python
+def student_t():
+    return bcpd.online_likelihoods.StudentT(alpha=0.1, beta=0.01, kappa=1, mu=0)
+
+
+R_auto, _ = bcpd.online_changepoint_detection(data, hazard, student_t(), backend="auto")
+print(bcpd.resolve_backend(data, student_t()))  # rust, or torch without the extension
+
+detector = bcpd.OnlineChangepointDetector(hazard, student_t(), backend="auto")
+print(detector.backend)  # the same answer
+```
+
+`"auto"` runs PyTorch in these cases:
+
+- The extension is not installed.
+- The likelihood is a subclass of a library class, or your own class.
+- The device is not the CPU.
+- An offline call has a finite `truncate`, data of shape `[T, 0]`, or data or a
+  likelihood parameter that require a gradient.
+- An offline likelihood has a parameter of a shape that only PyTorch takes: an
+  `mu0` with one value per dimension for `StudentT` or `NormalKnownVariance`, or
+  a `mu0` or `Psi0` that `MultivariateT` would broadcast, or a `Psi0` that is
+  not symmetric.
+
+The library chooses from the arguments, before it computes anything.
+`bcpd.resolve_backend(data, likelihood)` returns the choice for a call to one of
+the four functions, and takes `truncate` and `device` if the call has them. A
+detector has the choice in `detector.backend`.
+
+`"auto"` does not run PyTorch after Rust has rejected an input. A hazard outside
+`[0, 1]` or an invalid likelihood parameter raises `ValueError`, as with
+`backend="rust"`. Two errors do not depend on the arguments alone, so `"auto"`
+can raise them where PyTorch runs:
+
+- A streaming detector on Rust calls the hazard function on the run lengths
+  `0 .. 1023` when you create it. A function that fails there raises.
+- With `MultivariateT` and `max_run_length`, a detector on Rust raises
+  `MemoryError` if its state does not fit.
+
+The return values have the same types, dtypes, and shapes on both backends. The
+numbers and some behavior differ, as the lists on this page say. So these can
+change when the extension is installed or removed:
+
+- The numbers, by rounding.
+- The errors for invalid input, which Rust checks more strictly.
+- Whether the call updates the likelihood. PyTorch does, and Rust only reads it.
+- Whether you can pickle a streaming detector. On Rust you cannot.
+
+Pass `backend="torch"` or `backend="rust"` when you need one of them.
+
 ## Offline detection
 
 The offline detector uses the data on both sides of each position.
@@ -219,7 +276,8 @@ print(torch.allclose(log_marginals.exp(), probs, atol=1e-9))  # True
 ### On the Rust backend
 
 Both offline functions take `backend="rust"` (experimental).
-[Rust backend](#rust-backend-experimental) says which install has it.
+[Rust backend](#rust-backend-experimental) says which install has it. They take
+[`backend="auto"`](#let-the-library-choose-the-backend) too.
 
 ```python
 likelihood = bcpd.offline_likelihoods.StudentT()
@@ -245,21 +303,17 @@ depending on the function, the likelihood, and the series length.
 
 The backends differ in these ways:
 
-- Log values differ by rounding. The largest difference is 2.6e-11 on a
+- Log values differ by rounding. The largest difference is 2.5e-11 on a
   benchmark series of 2,000 points, where the log evidence is -2,883. The same
   entries of the table are finite on both backends, including those below
   `exp(-745)`, the smallest float64.
 - On a series with level shifts of 300 standard deviations, the log values differ
-  by 6.8e-8. For `StudentT` and `NormalKnownVariance`, Rust takes the scatter of
-  a segment as a difference of prefix sums of the data minus the mean of the
-  series, which loses digits in a segment far from that mean. PyTorch takes the
-  scatter relative to the first observation of the segment. Against exact sums,
-  the `StudentT` segment log likelihoods of Rust are off by up to 1.6e-8 there,
-  and those of PyTorch by up to 2.3e-12.
-- On three series with a regime at 1e8 next to one at 0, the segment log
-  likelihoods of Rust are off by up to 0.65 nats with `StudentT` and 12 nats
-  with `NormalKnownVariance`. Those of PyTorch are within 1.1e-13 nats and
-  within 4.2e-16 of their value.
+  by 1.6e-12. For `StudentT` and `NormalKnownVariance`, both backends take the
+  scatter of a segment relative to its first observation, so a segment far from
+  the mean of the series keeps its digits.
+- On two series with a noisy regime at 1e8 next to one at 0, the `StudentT`
+  segment log likelihoods of both backends are within 4.5e-13 nats of exact
+  arithmetic. Those of `NormalKnownVariance` are within 6.5e-16 of their value.
 - For `StudentT`, Rust rejects a prior with `alpha0`, `beta0`, or `kappa0` that
   is not positive and finite, or with a `mu0` that is not finite. It also rejects a
   prior function that returns NaN, and a series whose squared distances to its
@@ -267,7 +321,7 @@ The backends differ in these ways:
   input it raises `ValueError: math domain error` or returns NaN, `inf`, or
   `-inf`, which reads as a probability of 0.
 - With `MultivariateT`, the first two differences are 1.4e-11, on 1,000 points
-  of 5 dimensions, and 1.3e-9. Neither backend takes prefix sums for this model.
+  of 5 dimensions, and 1.3e-9.
 - With `MultivariateT`, a segment that holds a regime at 1e8 and one at 0 has a
   scale matrix of condition number near 1e16. On three such series, the log
   likelihoods of those segments are off by at most 8.5e-8 nats on Rust, which is
@@ -278,8 +332,9 @@ The backends differ in these ways:
   is not symmetric. It takes a `mu0` of one
   value or of `dims` values and a `Psi0` of shape `[dims, dims]`, where PyTorch
   broadcasts other shapes.
-- With `NormalKnownVariance` the first two differences are 2.0e-11, on 2,000
-  points, and 4.5e-8. With `Poisson` the first is 2.9e-11, on 2,000 counts.
+- With `NormalKnownVariance` the first two differences are 1.9e-11, on 2,000
+  points, and 1.1e-8, at log values near -2e7. With `Poisson` the first is
+  2.9e-11, on 2,000 counts.
 - For `NormalKnownVariance`, Rust rejects a `variance` or a `prior_variance` that
   is infinite, a `prior_variance` whose product with the number of observations
   is infinite, and a `mu0` that is not finite. PyTorch accepts them and returns
@@ -304,8 +359,8 @@ The backends differ in these ways:
   dimensions give such data a log likelihood of 0.
 - Rust raises `MemoryError` when its transition matrix of `4 n^2` bytes does not
   fit, where PyTorch raises `RuntimeError` for a table that does not fit.
-- Rust raises `ValueError` for a finite `truncate` and for data that require a
-  gradient. It does not move an MPS request to the CPU.
+- Rust raises `ValueError` for a finite `truncate` and for data or a likelihood
+  parameter that require a gradient. It does not move an MPS request to the CPU.
 - `offline_changepoint_marginals` on Rust needs memory proportional to `T` at
   every length.
 

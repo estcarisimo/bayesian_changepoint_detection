@@ -8,6 +8,25 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `backend="auto"` on `online_changepoint_detection`, `viterbi_changepoints`,
+  `offline_changepoint_detection`, `offline_changepoint_marginals` and
+  `OnlineChangepointDetector`. It runs Rust if the extension is installed and
+  supports the call, and Torch otherwise: for a subclass of a likelihood, a
+  device other than the CPU, a finite `truncate`, offline data or likelihood
+  parameters that require a gradient, and a likelihood parameter of a shape
+  that only Torch takes. The library chooses
+  from the arguments, before it computes anything. An error that Rust raises
+  for invalid input reaches the caller, and Torch does not run after it. The
+  default is still `"torch"`, and `"torch"` and `"rust"` return what they did.
+  Results with `"auto"` can differ between an install with the extension and
+  one without, as the `backend` Notes of each function list.
+- `resolve_backend(data, likelihood_model, truncate, device)` returns the
+  backend that `"auto"` chooses for a call, `"rust"` or `"torch"`. The
+  attribute `backend` of an `OnlineChangepointDetector` created with `"auto"`
+  holds the same answer.
+- `backend="rust"` on the offline functions raises `ValueError` for a
+  likelihood parameter that requires a gradient, as it does for such data.
+  It read the value and returned a result without a gradient before.
 - `bcpd` is a second import name of the Python package. `import bcpd` gives
   the package `bayesian_changepoint_detection` itself, and `bcpd.<submodule>`
   is the same module object as `bayesian_changepoint_detection.<submodule>`.
@@ -146,7 +165,7 @@ All notable changes to this project are documented here. The format follows
   in float64 and in log space, for a univariate `offline_likelihoods.StudentT`
   with any prior function, on the CPU. The tables have the same finite
   entries as on Torch, those below `exp(-745)` included, and log values
-  differ by at most 2.6e-11 on a benchmark series of 2,000 points. Default
+  differ by at most 2.5e-11 on a benchmark series of 2,000 points. Default
   results do not change. "On the Rust backend" in `docs/usage.md` lists the
   differences, and
   `benchmarks/results/2026-12-29-intel-i5-5257u-rust-backend-offline.md` has the
@@ -187,6 +206,19 @@ All notable changes to this project are documented here. The format follows
   version of the tag, and uploads them. A manual run with `target=none`
   builds and checks the files and uploads nothing, and `none` is now the
   default target.
+- Internal: the code that imports PyTorch moved to the subpackage
+  `bayesian_changepoint_detection/torch/`. The public modules
+  (`bayesian_models`, `streaming`, `segments`, `offline_likelihoods`,
+  `online_likelihoods`, `priors`, `hazard_functions`, `device` and
+  `generate_data`) import their names from it, so every documented import
+  path, object, result, pickle and message stays as it was. Three things
+  that were never documented differ. A name with a leading underscore is now
+  in `bayesian_changepoint_detection.torch.<module>`. A public
+  module holds the names in its new `__all__`, and no longer the names that
+  the old file imported, such as `torch`, `Optional` or `get_device` in
+  `online_likelihoods`. `inspect.getsource`
+  does not find a public class, because the class names the public module
+  and its code is in the subpackage.
 - The examples in `README.md`, `docs/`, the docstrings and `examples/` import
   the library as `import bayesian_changepoint_detection as bcpd` and call
   `bcpd.online_changepoint_detection`, `bcpd.online_likelihoods.StudentT` and
@@ -259,7 +291,7 @@ All notable changes to this project are documented here. The format follows
   relative to its first observation, and the scatter is a sum of
   non-negative terms (Welford's update). The formulas do not change. On
   those series the classes are now within 4.5e-13 nats, and
-  `NormalKnownVariance`, whose values are near 1e16 there, within 4.2e-16
+  `NormalKnownVariance`, whose values are near 1e16 there, within 6.5e-16
   of the value. The exception is a `MultivariateT` segment that holds both
   regimes: its scale matrix has a condition number near 1e16, and its log
   likelihood is within 1.1e-6 nats, which is 1.3e-9 of the value.
@@ -273,8 +305,9 @@ All notable changes to this project are documented here. The format follows
   `Psi0` that is not positive definite, where it returned a number without
   meaning, and `pdf` of the five classes raises `ValueError` for a segment
   that ends past the data. The Rust `StudentT` and `NormalKnownVariance`
-  still take prefix sums and are off by up to 0.65 and 12 nats on those
-  series (`tests/test_offline_distant_regimes.py`).
+  take the same moments along a row, and are within 4.5e-13 nats and
+  4.9e-16 of the value on those series
+  (`tests/test_offline_distant_regimes.py`).
 - The offline `Poisson` of the Torch backend lost digits with a large
   `alpha0`: 3.0e-9 nats at `alpha0 = 1e6`. It now takes
   `lgamma(alpha0 + S) - lgamma(alpha0)` and
